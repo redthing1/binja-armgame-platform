@@ -1,0 +1,64 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "arch/isa_profile.hpp"
+#include "binaryninjaapi.h"
+
+namespace armgame {
+
+class ArmGameArchitecture : public BinaryNinja::Architecture {
+  IsaProfile m_profile;
+  BinaryNinja::Ref<BinaryNinja::Architecture> m_stockArm;
+  BinaryNinja::Ref<BinaryNinja::Architecture> m_thumb;
+
+ public:
+  ArmGameArchitecture(IsaProfile profile, BinaryNinja::Ref<BinaryNinja::Architecture> stockArm);
+
+  IsaProfile profile() const { return m_profile; }
+  void set_thumb(BinaryNinja::Ref<BinaryNinja::Architecture> thumb) { m_thumb = std::move(thumb); }
+  BinaryNinja::Ref<BinaryNinja::Architecture> thumb() const { return m_thumb; }
+
+  BNEndianness GetEndianness() const override { return LittleEndian; }
+  size_t GetAddressSize() const override { return 4; }
+  size_t GetDefaultIntegerSize() const override { return 4; }
+  size_t GetInstructionAlignment() const override { return 4; }
+  size_t GetMaxInstructionLength() const override { return 4; }
+  uint32_t GetStackPointerRegister() override;
+  uint32_t GetLinkRegister() override;
+
+  BinaryNinja::Ref<BinaryNinja::Architecture> GetAssociatedArchitectureByAddress(uint64_t& addr) override;
+
+  std::string GetRegisterName(uint32_t reg) override;
+  std::string GetFlagName(uint32_t flag) override;
+  std::string GetFlagWriteTypeName(uint32_t flags) override;
+  BNFlagRole GetFlagRole(uint32_t flag, uint32_t semClass) override;
+  std::vector<uint32_t> GetAllFlags() override;
+  std::vector<uint32_t> GetAllFlagWriteTypes() override;
+  std::vector<uint32_t> GetFlagsWrittenByFlagWriteType(uint32_t flags) override;
+  std::vector<uint32_t> GetFlagsRequiredForFlagCondition(BNLowLevelILFlagCondition cond, uint32_t semClass) override;
+  size_t GetFlagWriteLowLevelIL(BNLowLevelILOperation op, size_t size, uint32_t writeType, uint32_t flag,
+                                BNRegisterOrConstant* operands, size_t operandCount,
+                                BinaryNinja::LowLevelILFunction& il) override;
+
+  std::vector<uint32_t> GetAllIntrinsics() override;
+  std::string GetIntrinsicName(uint32_t intrinsic) override;
+  std::vector<BinaryNinja::NameAndType> GetIntrinsicInputs(uint32_t intrinsic) override;
+  std::vector<BinaryNinja::Confidence<BinaryNinja::Ref<BinaryNinja::Type>>> GetIntrinsicOutputs(
+      uint32_t intrinsic) override;
+
+  std::vector<uint32_t> GetFullWidthRegisters() override;
+  std::vector<uint32_t> GetAllRegisters() override;
+  BNRegisterInfo GetRegisterInfo(uint32_t reg) override;
+
+  bool GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
+                          BinaryNinja::InstructionInfo& result) override;
+  bool GetInstructionText(const uint8_t* data, uint64_t addr, size_t& len,
+                          std::vector<BinaryNinja::InstructionTextToken>& result) override;
+  bool GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
+                                BinaryNinja::LowLevelILFunction& il) override;
+};
+
+} // namespace armgame

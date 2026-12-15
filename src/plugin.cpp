@@ -1,10 +1,9 @@
+#include "arch/arm32_arch.hpp"
+#include "arch/isa_profile.hpp"
+#include "arch/thumb1_arch.hpp"
 #include "binaryninjaapi.h"
 
 using namespace BinaryNinja;
-
-namespace armgame {
-void init_placeholder();
-}
 
 extern "C" {
 
@@ -16,14 +15,23 @@ BINARYNINJAPLUGIN void CorePluginDependencies() {
 }
 
 BINARYNINJAPLUGIN bool CorePluginInit() {
-  auto armv7 = Architecture::GetByName("armv7");
-  auto thumb2 = Architecture::GetByName("thumb2");
-  auto arm64 = Architecture::GetByName("aarch64");
-  if (!armv7 || !thumb2 || !arm64) {
+  auto stockArm = Architecture::GetByName("armv7");
+  auto stockThumb = Architecture::GetByName("thumb2");
+  auto stockArm64 = Architecture::GetByName("aarch64");
+  if (!stockArm || !stockThumb || !stockArm64) {
     LogError("ARM Game Platform requires the ARMv7 and ARM64 architecture plugins.");
     return false;
   }
-  armgame::init_placeholder();
+
+  for (armgame::IsaProfile profile :
+       {armgame::IsaProfile::Armv4T, armgame::IsaProfile::Armv5TE, armgame::IsaProfile::Armv6KVfpv2}) {
+    auto* arm = new armgame::ArmGameArchitecture(profile, stockArm);
+    auto* thumb = new armgame::Thumb1Architecture(profile, stockThumb, arm);
+    arm->set_thumb(thumb);
+    Architecture::Register(arm);
+    Architecture::Register(thumb);
+  }
+
   return true;
 }
 

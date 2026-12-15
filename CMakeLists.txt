@@ -42,7 +42,9 @@ set_target_properties(armv7_upstream PROPERTIES
 target_compile_options(armv7_upstream PRIVATE -w)
 
 add_library(armgame_backend STATIC
-  src/arch/placeholder.cpp
+  src/arch/isa_filter.cpp
+  src/arch/arm32_arch.cpp
+  src/arch/thumb1_arch.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -72,6 +74,7 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(armgame_platform_test
     test/test_main.cpp
+    test/test_arch_isa.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)
