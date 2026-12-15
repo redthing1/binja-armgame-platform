@@ -43,6 +43,7 @@ target_compile_options(armv7_upstream PRIVATE -w)
 
 add_library(armgame_backend STATIC
   src/arch/isa_filter.cpp
+  src/arch/vfpv2.cpp
   src/arch/arm32_arch.cpp
   src/arch/thumb1_arch.cpp
 )
@@ -75,6 +76,7 @@ if(BUILD_TESTING)
   add_executable(armgame_platform_test
     test/test_main.cpp
     test/test_arch_isa.cpp
+    test/test_vfpv2.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)

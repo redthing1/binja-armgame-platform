@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "arch/isa_filter.hpp"
+#include "arch/vfpv2.hpp"
 #include "armv7.h"
 #include "il.h"
 
@@ -131,6 +132,10 @@ bool ArmGameArchitecture::GetInstructionText(const uint8_t* data, uint64_t addr,
   if (len < 4) return false;
   const uint32_t w = read_u32le(data);
   if (!is_valid_arm32_encoding(m_profile, w)) return false;
+  if (has_vfpv2(m_profile) && is_arm32_vfp_encoding(w)) {
+    len = 4;
+    return vfpv2::format_text(w, addr, result, false);
+  }
   return m_stockArm->GetInstructionText(data, addr, len, result);
 }
 
@@ -140,6 +145,10 @@ bool ArmGameArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t
   const uint32_t w = read_u32le(data);
   if (!is_valid_arm32_encoding(m_profile, w)) return false;
   len = 4;
+
+  if (has_vfpv2(m_profile) && is_arm32_vfp_encoding(w)) {
+    return vfpv2::lift(il, w, addr, vfpv2::RegModel::SplitSingle);
+  }
 
   Instruction instr;
   std::memset(&instr, 0, sizeof(instr));
