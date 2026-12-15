@@ -63,6 +63,8 @@ add_library(armgame_backend STATIC
   src/analysis/switch_helpers.cpp
   src/analysis/veneers.cpp
   src/analysis/lifted_rewrites.cpp
+  src/analysis/svc_wrappers.cpp
+  src/analysis/ipc_annotate.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -98,6 +100,7 @@ if(BUILD_TESTING)
     test/test_abi.cpp
     test/test_syscalls.cpp
     test/test_switches_veneers.cpp
+    test/test_horizon.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)
