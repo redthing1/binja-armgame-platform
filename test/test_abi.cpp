@@ -165,3 +165,80 @@ TEST_CASE("aapcs-vfp decompiles untyped float, callee-saved vpush d8, and typed 
   CHECK_MSG(hlil1.find("b:4.d") != std::string::npos, hlil1);
   CHECK_MSG(hlil1.find("s3:s2") == std::string::npos, hlil1);
 }
+
+TEST_CASE("syscall calling conventions compute exact multi-register return locations") {
+  auto arm4 = Architecture::GetByName("arm-v4t");
+  auto arm11 = Architecture::GetByName("arm-v6k-vfpv2");
+  auto arm64 = Architecture::GetByName("aarch64");
+  auto armv7 = Architecture::GetByName("armv7");
+  REQUIRE(arm4 && arm11 && arm64 && armv7);
+
+  // BIOS_Div returns {quot -> r0, rem -> r1, abs_quot -> r3} (skipping r2!)
+  {
+    auto swi = arm4->GetCallingConventionByName("gba-swi");
+    REQUIRE(swi != nullptr);
+    CHECK(!swi->IsEligibleForHeuristics());
+    auto i32 = Type::IntegerType(4, true);
+    auto u32 = Type::IntegerType(4, false);
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(i32, "quot", 0);
+    sb.AddMemberAtOffset(i32, "rem", 4);
+    sb.AddMemberAtOffset(u32, "abs_quot", 8);
+    auto divOut = Type::StructureType(sb.Finalize());
+    auto loc = swi->GetReturnValueLocation(nullptr, ReturnValue(divOut));
+    REQUIRE(loc.components.size() == 3);
+    CHECK(loc.components[0].variable.storage == REG_R0);
+    CHECK(loc.components[1].variable.storage == REG_R1);
+    CHECK(loc.components[2].variable.storage == REG_R3);
+  }
+
+  // CTR SVC returns up to 4 words in r0..r3 (incl. 64-bit out member across r1:r2)
+  {
+    auto ctr = arm11->GetCallingConventionByName("ctr-svc");
+    REQUIRE(ctr != nullptr);
+    auto u32 = Type::IntegerType(4, false);
+    auto u64 = Type::IntegerType(8, false);
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(u32, "result", 0);
+    sb.AddMemberAtOffset(u64, "value", 8);
+    auto outTy = Type::StructureType(sb.Finalize());
+    auto loc = ctr->GetReturnValueLocation(nullptr, ReturnValue(outTy));
+    REQUIRE(loc.components.size() == 3);
+    CHECK(loc.components[0].variable.storage == REG_R0);
+    CHECK(loc.components[1].variable.storage == REG_R1);
+    CHECK(loc.components[2].variable.storage == REG_R2);
+  }
+
+  // NX64 SVC returns {result -> x0, value -> x1}
+  {
+    auto nx64 = arm64->GetCallingConventionByName("nx-svc64");
+    REQUIRE(nx64 != nullptr);
+    auto u32 = Type::IntegerType(4, false);
+    auto u64 = Type::IntegerType(8, false);
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(u32, "result", 0);
+    sb.AddMemberAtOffset(u64, "value", 8);
+    auto outTy = Type::StructureType(sb.Finalize());
+    auto loc = nx64->GetReturnValueLocation(nullptr, ReturnValue(outTy));
+    REQUIRE(loc.components.size() == 2);
+    CHECK(loc.components[0].variable.storage == arm64->GetRegisterByName("x0"));
+    CHECK(loc.components[1].variable.storage == arm64->GetRegisterByName("x1"));
+  }
+
+  // NX32 SVC returns up to 8 words in r0..r7
+  {
+    auto nx32 = armv7->GetCallingConventionByName("nx-svc32");
+    REQUIRE(nx32 != nullptr);
+    auto u32 = Type::IntegerType(4, false);
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(u32, "result", 0);
+    sb.AddMemberAtOffset(u32, "out0", 4);
+    sb.AddMemberAtOffset(u32, "out1", 8);
+    auto outTy = Type::StructureType(sb.Finalize());
+    auto loc = nx32->GetReturnValueLocation(nullptr, ReturnValue(outTy));
+    REQUIRE(loc.components.size() == 3);
+    CHECK(loc.components[0].variable.storage == REG_R0);
+    CHECK(loc.components[1].variable.storage == REG_R1);
+    CHECK(loc.components[2].variable.storage == REG_R2);
+  }
+}

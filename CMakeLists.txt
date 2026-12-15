@@ -52,6 +52,7 @@ add_library(armgame_backend STATIC
   src/abi/aapcs_common.cpp
   src/abi/aapcs_eabi.cpp
   src/abi/aapcs_vfp.cpp
+  src/abi/syscall_cc.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
