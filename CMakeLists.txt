@@ -44,8 +44,11 @@ target_compile_options(armv7_upstream PRIVATE -w)
 add_library(armgame_backend STATIC
   src/arch/isa_filter.cpp
   src/arch/vfpv2.cpp
+  src/arch/cp15_intrinsics.cpp
   src/arch/arm32_arch.cpp
   src/arch/thumb1_arch.cpp
+  src/arch/aarch64_hook.cpp
+  src/arch/armv7_hook.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -77,6 +80,7 @@ if(BUILD_TESTING)
     test/test_main.cpp
     test/test_arch_isa.cpp
     test/test_vfpv2.cpp
+    test/test_cp15.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)

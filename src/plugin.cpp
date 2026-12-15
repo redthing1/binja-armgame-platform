@@ -1,4 +1,6 @@
+#include "arch/aarch64_hook.hpp"
 #include "arch/arm32_arch.hpp"
+#include "arch/armv7_hook.hpp"
 #include "arch/isa_profile.hpp"
 #include "arch/thumb1_arch.hpp"
 #include "binaryninjaapi.h"
@@ -22,6 +24,11 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
     LogError("ARM Game Platform requires the ARMv7 and ARM64 architecture plugins.");
     return false;
   }
+
+  // Register minimal additive/bugfix hooks on stock armv7/thumb2 and aarch64.
+  Architecture::Register(new armgame::Armv7BugfixHook(stockArm, false));
+  Architecture::Register(new armgame::Armv7BugfixHook(stockThumb, true));
+  Architecture::Register(new armgame::Aarch64TlsHook(stockArm64));
 
   for (armgame::IsaProfile profile :
        {armgame::IsaProfile::Armv4T, armgame::IsaProfile::Armv5TE, armgame::IsaProfile::Armv6KVfpv2}) {

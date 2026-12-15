@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include "arch/cp15_intrinsics.hpp"
 #include "arch/isa_filter.hpp"
 #include "arch/vfpv2.hpp"
 #include "armv7.h"
@@ -57,14 +58,21 @@ size_t ArmGameArchitecture::GetFlagWriteLowLevelIL(BNLowLevelILOperation op, siz
   return m_stockArm->GetFlagWriteLowLevelIL(op, size, writeType, flag, operands, operandCount, il);
 }
 
-std::vector<uint32_t> ArmGameArchitecture::GetAllIntrinsics() { return m_stockArm->GetAllIntrinsics(); }
+std::vector<uint32_t> ArmGameArchitecture::GetAllIntrinsics() {
+  auto v = m_stockArm->GetAllIntrinsics();
+  cp15::append_profile_intrinsics(m_profile, v);
+  return v;
+}
 std::string ArmGameArchitecture::GetIntrinsicName(uint32_t intrinsic) {
+  if (cp15::is_custom_intrinsic(intrinsic)) return cp15::intrinsic_name(intrinsic);
   return m_stockArm->GetIntrinsicName(intrinsic);
 }
 std::vector<NameAndType> ArmGameArchitecture::GetIntrinsicInputs(uint32_t intrinsic) {
+  if (cp15::is_custom_intrinsic(intrinsic)) return cp15::intrinsic_inputs(intrinsic);
   return m_stockArm->GetIntrinsicInputs(intrinsic);
 }
 std::vector<Confidence<Ref<Type>>> ArmGameArchitecture::GetIntrinsicOutputs(uint32_t intrinsic) {
+  if (cp15::is_custom_intrinsic(intrinsic)) return cp15::intrinsic_outputs(intrinsic);
   return m_stockArm->GetIntrinsicOutputs(intrinsic);
 }
 
@@ -148,6 +156,9 @@ bool ArmGameArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t
 
   if (has_vfpv2(m_profile) && is_arm32_vfp_encoding(w)) {
     return vfpv2::lift(il, w, addr, vfpv2::RegModel::SplitSingle);
+  }
+  if (cp15::lift_arm32_cp15(m_profile, il, w)) {
+    return true;
   }
 
   Instruction instr;
