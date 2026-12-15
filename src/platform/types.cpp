@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include "analysis/metadata.hpp"
+
 namespace armgame::platform {
 
 using namespace BinaryNinja;
@@ -13,10 +15,16 @@ void define_if_missing(BinaryView* view, const std::string& id, const std::strin
   view->DefineType(id, QualifiedName(name), std::move(type));
 }
 
+void init_view_state(BinaryView* view) {
+  armgame::analysis::ensure_context_generation(view);
+  armgame::analysis::ensure_edit_notification(view);
+}
+
 } // namespace
 
 void define_gba_types(BinaryView* view) {
   if (!view) return;
+  init_view_state(view);
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
@@ -72,6 +80,7 @@ void define_gba_types(BinaryView* view) {
 
 void define_nds_types(BinaryView* view) {
   if (!view) return;
+  init_view_state(view);
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
@@ -100,6 +109,7 @@ void define_nds_types(BinaryView* view) {
 
 void define_ctr_types(BinaryView* view) {
   if (!view) return;
+  init_view_state(view);
   auto u32 = Type::IntegerType(4, false);
 
   define_if_missing(view, "ctr.CtrIpcHeader", "CtrIpcHeader", u32);
@@ -137,6 +147,7 @@ void define_ctr_types(BinaryView* view) {
 
 void define_nx64_types(BinaryView* view) {
   if (!view) return;
+  init_view_state(view);
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
@@ -191,6 +202,7 @@ void define_nx64_types(BinaryView* view) {
 
 void define_nx32_types(BinaryView* view) {
   if (!view) return;
+  init_view_state(view);
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);

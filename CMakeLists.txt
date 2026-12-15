@@ -59,6 +59,7 @@ add_library(armgame_backend STATIC
   src/platform/nds.cpp
   src/platform/ctr.cpp
   src/platform/nx.cpp
+  src/analysis/metadata.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)

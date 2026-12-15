@@ -1,0 +1,75 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "binaryninjaapi.h"
+
+namespace armgame::analysis {
+
+inline constexpr const char* kContextKey = "armgame.context";
+inline constexpr const char* kGenerationKey = "armgame.context_generation";
+inline constexpr const char* kSwitchHelpersKey = "armgame.switch_helpers";
+inline constexpr const char* kSvcWrappersKey = "armgame.svc_wrappers";
+inline constexpr const char* kGbaDiscoveredKey = "armgame.gba_discovered";
+
+enum class SwitchHelperKind : uint8_t {
+  ArmccSwitch8,
+  ArmccSwitch16,
+  ArmccSwitch32,
+  GccThumb1Uqi,
+  GccThumb1Sqi,
+  GccThumb1Uhi,
+  GccThumb1Shi,
+  GccThumb1Si,
+};
+
+struct SwitchHelperInfo {
+  uint64_t address = 0;
+  SwitchHelperKind kind = SwitchHelperKind::ArmccSwitch8;
+  uint8_t index_reg = 0; // r0..r7
+};
+
+struct LoaderContext {
+  uint64_t version = 1;
+  std::string console;
+  std::string abi_float;
+  std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
+  std::vector<uint64_t> irq_vectors;
+  std::vector<SwitchHelperInfo> switch_helpers;
+  std::vector<std::pair<uint64_t, uint8_t>> call_via;
+};
+
+bool is_gba_platform(BinaryNinja::Platform* plat);
+bool is_nds_platform(BinaryNinja::Platform* plat);
+bool is_nds9_platform(BinaryNinja::Platform* plat);
+bool is_nds7_platform(BinaryNinja::Platform* plat);
+bool is_ctr_platform(BinaryNinja::Platform* plat);
+bool is_nx64_platform(BinaryNinja::Platform* plat);
+bool is_nx32_platform(BinaryNinja::Platform* plat);
+bool is_nx_platform(BinaryNinja::Platform* plat);
+bool is_horizon_platform(BinaryNinja::Platform* plat);
+bool is_armgame_platform(BinaryNinja::Platform* plat);
+
+const char* switch_helper_kind_name(SwitchHelperKind kind);
+std::optional<SwitchHelperKind> parse_switch_helper_kind(const std::string& name);
+
+uint64_t get_context_generation(BinaryNinja::BinaryView* view);
+uint64_t ensure_context_generation(BinaryNinja::BinaryView* view);
+uint64_t bump_context_generation(BinaryNinja::BinaryView* view);
+
+std::optional<LoaderContext> load_loader_context(BinaryNinja::BinaryView* view);
+
+// Reads valid current-generation detected helpers merged with loader known_helpers.
+std::vector<SwitchHelperInfo> load_switch_helpers(BinaryNinja::BinaryView* view);
+std::optional<SwitchHelperInfo> find_switch_helper(BinaryNinja::BinaryView* view, uint64_t addr);
+void store_switch_helpers(BinaryNinja::BinaryView* view, uint64_t generation,
+                          const std::vector<SwitchHelperInfo>& helpers);
+
+// Idempotently attaches byte-edit invalidation notification to an armgame view.
+void ensure_edit_notification(BinaryNinja::BinaryView* view);
+
+} // namespace armgame::analysis
