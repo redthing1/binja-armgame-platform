@@ -1,6 +1,7 @@
 #include "abi/aapcs_eabi.hpp"
 #include "abi/aapcs_vfp.hpp"
 #include "abi/syscall_cc.hpp"
+#include "analysis/gba_discover.hpp"
 #include "analysis/ipc_annotate.hpp"
 #include "analysis/lifted_rewrites.hpp"
 #include "analysis/svc_wrappers.hpp"
@@ -107,6 +108,7 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
   if (!armgame::platform::register_platform_type_activity(modWf) ||
       !armgame::analysis::register_switch_helpers_activity(modWf) ||
+      !armgame::analysis::register_gba_discover_activity(modWf) ||
       !armgame::analysis::register_svc_wrappers_activity(modWf) ||
       !armgame::analysis::register_ipc_annotate_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {
     LogError("ARM Game Platform failed to register module workflow.");
