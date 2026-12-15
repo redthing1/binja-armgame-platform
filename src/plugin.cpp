@@ -7,6 +7,7 @@
 #include "arch/isa_profile.hpp"
 #include "arch/thumb1_arch.hpp"
 #include "binaryninjaapi.h"
+#include "platform/ctr.hpp"
 #include "platform/gba.hpp"
 #include "platform/nds.hpp"
 #include "platform/types.hpp"
@@ -91,8 +92,11 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   auto thumb4 = Architecture::GetByName("thumb-v4t");
   auto arm5 = Architecture::GetByName("arm-v5te");
   auto thumb5 = Architecture::GetByName("thumb-v5te");
+  auto arm6 = Architecture::GetByName("arm-v6k-vfpv2");
+  auto thumb6 = Architecture::GetByName("thumb-v6k-vfpv2");
   armgame::platform::register_gba_platforms(arm4, thumb4);
   armgame::platform::register_nds_platforms(arm5, thumb5, arm4, thumb4);
+  armgame::platform::register_ctr_platforms(arm6, thumb6);
 
   auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
   if (!armgame::platform::register_platform_type_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {

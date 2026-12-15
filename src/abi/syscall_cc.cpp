@@ -72,7 +72,7 @@ CtrSvcCallingConvention::CtrSvcCallingConvention(Architecture* arch, const std::
     : CallingConvention(arch, name) {}
 
 std::vector<uint32_t> CtrSvcCallingConvention::GetIntegerArgumentRegisters() {
-  return {FAKEREG_SYSCALL_INFO, REG_R0, REG_R1, REG_R2, REG_R3, REG_R4};
+  return {FAKEREG_SYSCALL_INFO, REG_R0, REG_R1, REG_R2, REG_R3, REG_R4, REG_R5};
 }
 
 std::vector<uint32_t> CtrSvcCallingConvention::GetCallerSavedRegisters() {
@@ -91,7 +91,7 @@ uint32_t CtrSvcCallingConvention::GetHighIntegerReturnValueRegister() { return R
 
 bool CtrSvcCallingConvention::IsReturnTypeRegisterCompatible(BinaryView* view, Type* type) {
   auto t = resolve_type(view, type);
-  return t && t->GetClass() != VoidTypeClass && t->GetWidth() <= 16;
+  return t && t->GetClass() != VoidTypeClass && t->GetWidth() <= 24;
 }
 
 ValueLocation CtrSvcCallingConvention::GetReturnValueLocation(BinaryView* view, const ReturnValue& result) {
@@ -101,14 +101,14 @@ ValueLocation CtrSvcCallingConvention::GetReturnValueLocation(BinaryView* view, 
     auto s = t->GetStructure();
     if (s) {
       const auto members = s->GetMembers();
-      if (!members.empty() && members.size() <= 4) {
+      if (!members.empty() && members.size() <= 6) {
         std::vector<ValueLocationComponent> comps;
         uint32_t reg_idx = 0;
         for (const auto& m : members) {
           auto mt = m.type.GetValue();
           const size_t w = mt ? mt->GetWidth() : 4;
           const uint32_t nregs = static_cast<uint32_t>((w + 3) / 4);
-          if (reg_idx + nregs > 4U) break;
+          if (reg_idx + nregs > 6U) break;
           for (uint32_t j = 0; j < nregs; ++j) {
             const size_t chunk = (j + 1U == nregs && (w % 4U) != 0U) ? (w % 4U) : 4U;
             comps.emplace_back(Variable::Register(REG_R0 + reg_idx++),
