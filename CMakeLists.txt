@@ -106,6 +106,7 @@ if(BUILD_TESTING)
     test/test_horizon.cpp
     test/test_gba_discover.cpp
     test/test_renderers.cpp
+    test/test_persistence.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)
