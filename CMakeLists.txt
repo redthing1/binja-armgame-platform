@@ -60,6 +60,8 @@ add_library(armgame_backend STATIC
   src/platform/ctr.cpp
   src/platform/nx.cpp
   src/analysis/metadata.cpp
+  src/analysis/veneers.cpp
+  src/analysis/lifted_rewrites.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)

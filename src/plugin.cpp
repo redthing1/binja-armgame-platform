@@ -1,6 +1,7 @@
 #include "abi/aapcs_eabi.hpp"
 #include "abi/aapcs_vfp.hpp"
 #include "abi/syscall_cc.hpp"
+#include "analysis/lifted_rewrites.hpp"
 #include "arch/aarch64_hook.hpp"
 #include "arch/arm32_arch.hpp"
 #include "arch/armv7_hook.hpp"
@@ -103,6 +104,12 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
   if (!armgame::platform::register_platform_type_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {
     LogError("ARM Game Platform failed to register module workflow.");
+    return false;
+  }
+
+  auto fnWf = Workflow::Get("core.function.metaAnalysis")->Clone("core.function.metaAnalysis");
+  if (!armgame::analysis::register_lifted_rewrites_activity(fnWf) || !Workflow::RegisterWorkflow(fnWf)) {
+    LogError("ARM Game Platform failed to register function workflow.");
     return false;
   }
 
