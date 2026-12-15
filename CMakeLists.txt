@@ -55,6 +55,8 @@ add_library(armgame_backend STATIC
   src/abi/syscall_cc.cpp
   src/platform/clang_target.cpp
   src/platform/types.cpp
+  src/platform/gba.cpp
+  src/platform/nds.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)

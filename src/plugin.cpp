@@ -7,6 +7,9 @@
 #include "arch/isa_profile.hpp"
 #include "arch/thumb1_arch.hpp"
 #include "binaryninjaapi.h"
+#include "platform/gba.hpp"
+#include "platform/nds.hpp"
+#include "platform/types.hpp"
 
 using namespace BinaryNinja;
 
@@ -82,6 +85,19 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
         thumb->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(thumb, "nds9-swi"));
       }
     }
+  }
+
+  auto arm4 = Architecture::GetByName("arm-v4t");
+  auto thumb4 = Architecture::GetByName("thumb-v4t");
+  auto arm5 = Architecture::GetByName("arm-v5te");
+  auto thumb5 = Architecture::GetByName("thumb-v5te");
+  armgame::platform::register_gba_platforms(arm4, thumb4);
+  armgame::platform::register_nds_platforms(arm5, thumb5, arm4, thumb4);
+
+  auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
+  if (!armgame::platform::register_platform_type_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {
+    LogError("ARM Game Platform failed to register module workflow.");
+    return false;
   }
 
   return true;
