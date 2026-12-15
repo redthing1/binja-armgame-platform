@@ -1,3 +1,4 @@
+#include "abi/aapcs_eabi.hpp"
 #include "arch/aarch64_hook.hpp"
 #include "arch/arm32_arch.hpp"
 #include "arch/armv7_hook.hpp"
@@ -37,6 +38,16 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
     arm->set_thumb(thumb);
     Architecture::Register(arm);
     Architecture::Register(thumb);
+
+    auto* armEabi = new armgame::abi::AapcsEabiConvention(arm);
+    arm->RegisterCallingConvention(armEabi);
+    arm->SetDefaultCallingConvention(armEabi);
+    arm->SetCdeclCallingConvention(armEabi);
+
+    auto* thumbEabi = new armgame::abi::AapcsEabiConvention(thumb);
+    thumb->RegisterCallingConvention(thumbEabi);
+    thumb->SetDefaultCallingConvention(thumbEabi);
+    thumb->SetCdeclCallingConvention(thumbEabi);
   }
 
   return true;

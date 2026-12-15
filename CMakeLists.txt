@@ -49,6 +49,8 @@ add_library(armgame_backend STATIC
   src/arch/thumb1_arch.cpp
   src/arch/aarch64_hook.cpp
   src/arch/armv7_hook.cpp
+  src/abi/aapcs_common.cpp
+  src/abi/aapcs_eabi.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
