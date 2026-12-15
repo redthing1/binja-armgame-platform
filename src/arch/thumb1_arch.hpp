@@ -59,6 +59,8 @@ class Thumb1Architecture : public BinaryNinja::Architecture {
                           std::vector<BinaryNinja::InstructionTextToken>& result) override;
   bool GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
                                 BinaryNinja::LowLevelILFunction& il) override;
+  void AnalyzeBasicBlocks(BinaryNinja::Function* function,
+                          BinaryNinja::BasicBlockAnalysisContext& context) override;
 };
 
 } // namespace armgame

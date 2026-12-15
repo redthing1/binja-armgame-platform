@@ -1,10 +1,12 @@
 #include "analysis/lifted_rewrites.hpp"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "analysis/metadata.hpp"
+#include "analysis/switch_helpers.hpp"
 #include "analysis/veneers.hpp"
 #include "arch/cp15_intrinsics.hpp"
 #include "armv7.h"
@@ -122,7 +124,7 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
       }
     }
 
-    // 3. `_call_via_r0..r12` and ARM<->Thumb / long-branch veneers on calls, tailcalls, and jumps.
+    // 3. Switch helpers, `_call_via_r0..r12`, and ARM<->Thumb / long-branch veneers.
     if (check_arm_stubs &&
         (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL || instr.operation == LLIL_JUMP)) {
       const auto dest = instr.GetDestExpr();
@@ -131,14 +133,49 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
       const uint64_t target = raw_target & ~1ULL;
       const bool target_thumb = call_target_is_thumb(view, arch, instr.address, raw_target);
 
-      // 3a. Live-byte `_call_via_r0..r12` -> `call(rN)` / `jump(rN)`.
+      // 3a. Thumb switch-table helper (`bl __ARM_common_switch*` / `__gnu_thumb1_case_*`) -> JumpTo.
+      if (instr.operation == LLIL_CALL && arch->GetName().rfind("thumb", 0) == 0) {
+        if (auto helper = find_switch_helper(view, target)) {
+          if (auto tbl = parse_switch_table(view, arch, *helper, fn->GetStart(), instr.address)) {
+            std::map<uint64_t, BNLowLevelILLabel*> case_labels;
+            bool all_found = !tbl->case_targets.empty();
+            for (size_t idx = 0; idx < tbl->case_targets.size(); ++idx) {
+              BNLowLevelILLabel* lbl = llil->GetLabelForAddress(arch, tbl->case_targets[idx]);
+              if (!lbl) {
+                all_found = false;
+                break;
+              }
+              case_labels[idx] = lbl;
+            }
+            if (all_found) {
+              const uint32_t idx_reg_id = REG_R0 + tbl->index_reg;
+              BNLowLevelILLabel* def_lbl =
+                  tbl->default_target ? llil->GetLabelForAddress(arch, *tbl->default_target) : nullptr;
+              if (def_lbl) {
+                LowLevelILLabel sw_lbl;
+                llil->MarkLabel(sw_lbl);
+                llil->AddInstruction(llil->JumpTo(llil->Register(4, idx_reg_id), case_labels));
+                const ExprId cond = llil->CompareUnsignedGreaterEqual(
+                    4, llil->Register(4, idx_reg_id), llil->Const(4, tbl->case_targets.size()));
+                llil->ReplaceExpr(instr.exprIndex, llil->If(cond, *def_lbl, sw_lbl));
+              } else {
+                llil->ReplaceExpr(instr.exprIndex, llil->JumpTo(llil->Register(4, idx_reg_id), case_labels));
+              }
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      // 3b. Live-byte `_call_via_r0..r12` -> `call(rN)` / `jump(rN)`.
       if (auto reg = match_call_via(view, target, target_thumb)) {
         llil->ReplaceExpr(dest.exprIndex, llil->Register(4, REG_R0 + *reg));
         changed = true;
         continue;
       }
 
-      // 3b. Live-byte ARM<->Thumb and long-branch veneers -> direct target.
+      // 3c. Live-byte ARM<->Thumb and long-branch veneers -> direct target.
       if (auto resolved = resolve_veneer(view, target, target_thumb, is_armv4t)) {
         llil->ReplaceExpr(dest.exprIndex, llil->ConstPointer(4, resolved->target));
         if (auto target_plat = platform_for_mode(plat, resolved->target_thumb)) {

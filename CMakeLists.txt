@@ -60,6 +60,7 @@ add_library(armgame_backend STATIC
   src/platform/ctr.cpp
   src/platform/nx.cpp
   src/analysis/metadata.cpp
+  src/analysis/switch_helpers.cpp
   src/analysis/veneers.cpp
   src/analysis/lifted_rewrites.cpp
 )
@@ -96,6 +97,7 @@ if(BUILD_TESTING)
     test/test_cp15.cpp
     test/test_abi.cpp
     test/test_syscalls.cpp
+    test/test_switches_veneers.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)

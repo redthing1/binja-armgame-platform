@@ -1,10 +1,19 @@
 #include "arch/thumb1_arch.hpp"
 
 #include <cstring>
+#include <map>
+#include <queue>
+#include <set>
+#include <span>
+#include <unordered_map>
+#include <vector>
 
+#include "analysis/metadata.hpp"
+#include "analysis/switch_helpers.hpp"
 #include "arch/isa_filter.hpp"
 #include "armv7.h"
 #include "il.h"
+#include "lowlevelilinstruction.h"
 #include "spec.h"
 #include "disassembler.h"
 
@@ -162,6 +171,222 @@ bool Thumb1Architecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t 
   len = instrLen;
   GetLowLevelILForThumbInstruction(this, il, &res, false);
   return true;
+}
+
+void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisContext& context) {
+  auto view = function ? function->GetView() : nullptr;
+  if (!view) {
+    DefaultAnalyzeBasicBlocks(function, context);
+    return;
+  }
+
+  const auto helpers_vec = analysis::load_switch_helpers(view);
+  if (helpers_vec.empty()) {
+    DefaultAnalyzeBasicBlocks(function, context);
+    return;
+  }
+
+  std::unordered_map<uint64_t, analysis::SwitchHelperInfo> helper_map;
+  helper_map.reserve(helpers_vec.size());
+  for (const auto& h : helpers_vec) helper_map[h.address & ~1ULL] = h;
+
+  const auto func_platform = function->GetPlatform();
+  const auto func_start = function->GetStart();
+  const auto indirect_branches = context.GetIndirectBranches();
+  const auto& indirect_no_ret = context.GetIndirectNoReturnCalls();
+  auto& direct_refs = context.GetDirectCodeReferences();
+  auto& direct_no_ret = context.GetDirectNoReturnCalls();
+  auto instr_data = context.GetLifterInstructionData();
+  const bool translate_tail_calls = context.GetTranslateTailCalls();
+  const uint64_t max_size = context.GetMaxFunctionSize();
+  uint64_t total_size = 0;
+
+  std::queue<ArchAndAddr> work;
+  std::set<ArchAndAddr> seen;
+  std::map<ArchAndAddr, Ref<BasicBlock>> instr_blocks;
+
+  ArchAndAddr entry(this, func_start);
+  work.push(entry);
+  seen.insert(entry);
+
+  while (!work.empty()) {
+    if (view->AnalysisIsAborted()) return;
+    ArchAndAddr loc = work.front();
+    work.pop();
+
+    Ref<BasicBlock> block = context.CreateBasicBlock(loc.arch, loc.address);
+    bool ended = false;
+
+    while (!ended) {
+      if (view->AnalysisIsAborted()) return;
+
+      if (auto it = instr_blocks.find(loc); it != instr_blocks.end()) {
+        Ref<BasicBlock> target_block = it->second;
+        if (target_block->GetStart() == loc.address) {
+          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch,
+                                        block->GetStart() != loc.address);
+        } else {
+          Ref<BasicBlock> split = context.CreateBasicBlock(loc.arch, loc.address);
+          if (instr_data) {
+            std::span<const uint8_t> tail = instr_data->Get(target_block, loc.address);
+            std::vector<uint8_t> copy(tail.begin(), tail.end());
+            instr_data->Append(split, copy);
+          }
+          split->SetFallThroughToFunction(target_block->IsFallThroughToFunction());
+          split->SetUndeterminedOutgoingEdges(target_block->HasUndeterminedOutgoingEdges());
+          split->SetCanExit(target_block->CanExit());
+          split->SetEnd(target_block->GetEnd());
+
+          target_block->SetFallThroughToFunction(false);
+          target_block->SetUndeterminedOutgoingEdges(false);
+          target_block->SetCanExit(true);
+          target_block->SetEnd(loc.address);
+
+          for (uint64_t a = loc.address; a < split->GetEnd(); a += 2) {
+            auto k = instr_blocks.find(ArchAndAddr(loc.arch, a));
+            if (k != instr_blocks.end() && k->second == target_block) k->second = split;
+          }
+          for (const auto& edge : target_block->GetPendingOutgoingEdges()) {
+            split->AddPendingOutgoingEdge(edge.type, edge.target, edge.arch, edge.fallThrough);
+          }
+          target_block->ClearPendingOutgoingEdges();
+          target_block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch, true);
+          seen.insert(loc);
+          context.AddFunctionBasicBlock(split);
+          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch);
+        }
+        break;
+      }
+
+      uint8_t opcode[4];
+      const size_t avail = view->Read(opcode, loc.address, loc.arch->GetMaxInstructionLength());
+      if (avail < 2) {
+        block->SetHasInvalidInstructions(true);
+        break;
+      }
+
+      InstructionInfo info;
+      if (!loc.arch->GetInstructionInfo(opcode, loc.address, avail, info) || info.length == 0 ||
+          info.length > avail) {
+        block->SetHasInvalidInstructions(true);
+        break;
+      }
+
+      instr_blocks[loc] = block;
+      bool ends_block = false;
+
+      for (size_t i = 0; i < info.branchCount; ++i) {
+        const auto bt = info.branchType[i];
+        if (bt == CallDestination) {
+          const uint64_t call_target = info.branchTarget[i] & ~1ULL;
+          if (auto hit = helper_map.find(call_target); hit != helper_map.end()) {
+            if (auto tbl = analysis::parse_switch_table(view, this, hit->second, func_start, loc.address)) {
+              analysis::define_switch_table_datavar(view, *tbl);
+              direct_refs[call_target].emplace(loc);
+              std::set<uint64_t> unique_targets(tbl->case_targets.begin(), tbl->case_targets.end());
+              if (tbl->default_target) unique_targets.insert(*tbl->default_target);
+              for (uint64_t t : unique_targets) {
+                direct_refs[t].emplace(loc);
+                ArchAndAddr dst(this, t);
+                block->AddPendingOutgoingEdge(IndirectBranch, t, this);
+                if (seen.insert(dst).second) work.push(dst);
+              }
+              ends_block = true;
+              continue;
+            }
+          }
+
+          if (view->IsValidOffset(info.branchTarget[i]) && view->IsOffsetExecutable(info.branchTarget[i])) {
+            Ref<Architecture> dst_arch =
+                info.branchArch[i] ? Ref<Architecture>(new CoreArchitecture(info.branchArch[i])) : loc.arch;
+            Ref<Platform> dst_plat = func_platform;
+            if (dst_arch != func_platform->GetArchitecture()) {
+              if (auto rel = func_platform->GetRelatedPlatform(dst_arch)) dst_plat = rel;
+            }
+            if (auto callee = view->AddFunctionForAnalysis(dst_plat, info.branchTarget[i], true)) {
+              context.AddTempOutgoingReference(callee);
+              direct_refs[info.branchTarget[i]].emplace(loc);
+              if (!callee->CanReturn()) {
+                direct_no_ret.insert(loc);
+                ends_block = true;
+                block->SetCanExit(false);
+              }
+            }
+          }
+        } else if (bt == UnconditionalBranch || bt == TrueBranch || bt == FalseBranch) {
+          ends_block = true;
+          if (view->IsValidOffset(info.branchTarget[i]) && view->IsOffsetExecutable(info.branchTarget[i])) {
+            Ref<Architecture> dst_arch =
+                info.branchArch[i] ? Ref<Architecture>(new CoreArchitecture(info.branchArch[i])) : loc.arch;
+            Ref<Platform> dst_plat = func_platform;
+            if (dst_arch != func_platform->GetArchitecture()) {
+              if (auto rel = func_platform->GetRelatedPlatform(dst_arch)) dst_plat = rel;
+            }
+            direct_refs[info.branchTarget[i]].emplace(loc);
+            auto other = function->GetCalleeForAnalysis(dst_plat, info.branchTarget[i], true);
+            if (translate_tail_calls && other && other->GetStart() != func_start && bt == UnconditionalBranch) {
+              if (!other->CanReturn()) {
+                direct_no_ret.insert(loc);
+                block->SetCanExit(false);
+              }
+            } else {
+              ArchAndAddr dst(dst_arch, info.branchTarget[i]);
+              block->AddPendingOutgoingEdge(bt, dst.address, dst.arch);
+              if (seen.insert(dst).second) work.push(dst);
+            }
+          }
+        } else if (bt == FunctionReturn) {
+          ends_block = true;
+        } else if (bt == IndirectBranch || bt == UnresolvedBranch || bt == ExceptionBranch) {
+          ends_block = true;
+          if (bt == IndirectBranch) {
+            Ref<LowLevelILFunction> tmp_il = new LowLevelILFunction(loc.arch, nullptr);
+            size_t tmp_len = info.length;
+            loc.arch->GetInstructionLowLevelIL(opcode, loc.address, tmp_len, *tmp_il);
+            for (size_t idx = 0; idx < tmp_il->GetInstructionCount(); ++idx) {
+              if ((*tmp_il)[idx].operation == LLIL_CALL) {
+                ends_block = false;
+                break;
+              }
+            }
+          }
+          if (auto ib = indirect_branches.find(loc); ib != indirect_branches.end()) {
+            for (const auto& target_aa : ib->second) {
+              direct_refs[target_aa.address].emplace(loc);
+              block->AddPendingOutgoingEdge(IndirectBranch, target_aa.address, target_aa.arch);
+              if (seen.insert(target_aa).second) work.push(target_aa);
+            }
+          } else if (bt == ExceptionBranch) {
+            block->SetCanExit(false);
+          } else if (ends_block) {
+            block->SetUndeterminedOutgoingEdges(true);
+          }
+        }
+      }
+
+      if (indirect_no_ret.count(loc)) {
+        ends_block = true;
+        block->SetCanExit(false);
+      }
+
+      loc.address += info.length;
+      if (instr_data) instr_data->Append(block, std::span<const uint8_t>(opcode, info.length));
+      total_size += info.length;
+
+      if (ends_block) break;
+      if (max_size && total_size > max_size) {
+        context.SetMaxSizeReached(true);
+        break;
+      }
+    }
+
+    if (block->GetStart() < loc.address) {
+      block->SetEnd(loc.address);
+      context.AddFunctionBasicBlock(block);
+    }
+  }
+
+  context.Finalize();
 }
 
 } // namespace armgame

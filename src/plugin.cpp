@@ -2,6 +2,7 @@
 #include "abi/aapcs_vfp.hpp"
 #include "abi/syscall_cc.hpp"
 #include "analysis/lifted_rewrites.hpp"
+#include "analysis/switch_helpers.hpp"
 #include "arch/aarch64_hook.hpp"
 #include "arch/arm32_arch.hpp"
 #include "arch/armv7_hook.hpp"
@@ -102,7 +103,8 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   armgame::platform::register_nx_platforms(hookedArm64, hookedArm, hookedThumb);
 
   auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
-  if (!armgame::platform::register_platform_type_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {
+  if (!armgame::platform::register_platform_type_activity(modWf) ||
+      !armgame::analysis::register_switch_helpers_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {
     LogError("ARM Game Platform failed to register module workflow.");
     return false;
   }
