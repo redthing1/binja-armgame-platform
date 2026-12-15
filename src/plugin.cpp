@@ -17,6 +17,8 @@
 #include "platform/nds.hpp"
 #include "platform/nx.hpp"
 #include "platform/types.hpp"
+#include "render/ctr_renderers.hpp"
+#include "render/nx_renderers.hpp"
 
 using namespace BinaryNinja;
 
@@ -104,6 +106,9 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   armgame::platform::register_nds_platforms(arm5, thumb5, arm4, thumb4);
   armgame::platform::register_ctr_platforms(arm6, thumb6);
   armgame::platform::register_nx_platforms(hookedArm64, hookedArm, hookedThumb);
+
+  armgame::render::register_ctr_renderers();
+  armgame::render::register_nx_renderers();
 
   auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
   if (!armgame::platform::register_platform_type_activity(modWf) ||

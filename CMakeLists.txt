@@ -66,6 +66,8 @@ add_library(armgame_backend STATIC
   src/analysis/svc_wrappers.cpp
   src/analysis/ipc_annotate.cpp
   src/analysis/gba_discover.cpp
+  src/render/ctr_renderers.cpp
+  src/render/nx_renderers.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -103,6 +105,7 @@ if(BUILD_TESTING)
     test/test_switches_veneers.cpp
     test/test_horizon.cpp
     test/test_gba_discover.cpp
+    test/test_renderers.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)
