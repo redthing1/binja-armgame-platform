@@ -58,6 +58,7 @@ add_library(armgame_backend STATIC
   src/platform/gba.cpp
   src/platform/nds.cpp
   src/platform/ctr.cpp
+  src/platform/nx.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -91,6 +92,7 @@ if(BUILD_TESTING)
     test/test_vfpv2.cpp
     test/test_cp15.cpp
     test/test_abi.cpp
+    test/test_syscalls.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)
