@@ -51,6 +51,7 @@ add_library(armgame_backend STATIC
   src/arch/armv7_hook.cpp
   src/abi/aapcs_common.cpp
   src/abi/aapcs_eabi.cpp
+  src/abi/aapcs_vfp.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -83,6 +84,7 @@ if(BUILD_TESTING)
     test/test_arch_isa.cpp
     test/test_vfpv2.cpp
     test/test_cp15.cpp
+    test/test_abi.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)

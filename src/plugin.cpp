@@ -1,4 +1,5 @@
 #include "abi/aapcs_eabi.hpp"
+#include "abi/aapcs_vfp.hpp"
 #include "arch/aarch64_hook.hpp"
 #include "arch/arm32_arch.hpp"
 #include "arch/armv7_hook.hpp"
@@ -41,13 +42,25 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
 
     auto* armEabi = new armgame::abi::AapcsEabiConvention(arm);
     arm->RegisterCallingConvention(armEabi);
-    arm->SetDefaultCallingConvention(armEabi);
-    arm->SetCdeclCallingConvention(armEabi);
-
     auto* thumbEabi = new armgame::abi::AapcsEabiConvention(thumb);
     thumb->RegisterCallingConvention(thumbEabi);
-    thumb->SetDefaultCallingConvention(thumbEabi);
-    thumb->SetCdeclCallingConvention(thumbEabi);
+
+    if (armgame::has_vfpv2(profile)) {
+      auto* armVfp = new armgame::abi::AapcsVfpConvention(arm);
+      arm->RegisterCallingConvention(armVfp);
+      arm->SetDefaultCallingConvention(armVfp);
+      arm->SetCdeclCallingConvention(armVfp);
+
+      auto* thumbVfp = new armgame::abi::AapcsVfpConvention(thumb);
+      thumb->RegisterCallingConvention(thumbVfp);
+      thumb->SetDefaultCallingConvention(thumbVfp);
+      thumb->SetCdeclCallingConvention(thumbVfp);
+    } else {
+      arm->SetDefaultCallingConvention(armEabi);
+      arm->SetCdeclCallingConvention(armEabi);
+      thumb->SetDefaultCallingConvention(thumbEabi);
+      thumb->SetCdeclCallingConvention(thumbEabi);
+    }
   }
 
   return true;
