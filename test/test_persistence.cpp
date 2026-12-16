@@ -66,6 +66,15 @@ TEST_CASE("database save and reopen preserves platform types, SYSCALLS, and Cons
     CHECK_MSG(after.find("__ctr_get_tls") != std::string::npos, "after:\n" << after);
     CHECK_MSG(after.find("CTR_IPC_CMD(0x0001, 1, 2)") != std::string::npos, "after:\n" << after);
     CHECK_MSG(after.find("svcSendSyncRequest") != std::string::npos, "after:\n" << after);
+
+    // Explicitly reanalyze after database reopen and confirm idempotent IPC tags are restored.
+    fn->Reanalyze();
+    reopened->UpdateAnalysisAndWait();
+    bool has_ipc_tag = false;
+    for (const auto& tref : fn->GetAutoAddressTagsInRange(ctr->GetArchitecture(), base, base + 0x20)) {
+      if (tref.tag && tref.tag->GetData() == "CTR IPC 0x0001 (1, 2)") has_ipc_tag = true;
+    }
+    CHECK_MSG(has_ipc_tag, "expected IPC tag to be restored after reanalysis on reopened database");
     reopened->GetFile()->Close();
   }
 

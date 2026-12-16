@@ -92,6 +92,84 @@ TEST_CASE("3DS CTR SVC wrapper recognition auto-names, types, and preserves user
   REQUIRE(t2 != nullptr);
   CHECK_MSG(t2->GetParameters().size() == 6, "svcControlMemory params=" << t2->GetParameters().size());
   CHECK_MSG(t2->GetString().find("CtrResult") != std::string::npos, "t2=" << t2->GetString());
+  CHECK_MSG(!f2->HasUserType(), "SVC wrapper prototype must remain auto-discovered, not user type");
+}
+
+TEST_CASE("3DS CTR SVC wrappers preserve exact structs/noreturn and reject inlined IPC client methods") {
+  auto ctr = Platform::GetByName("ctr-arm11");
+  REQUIRE(ctr != nullptr);
+  const uint64_t base = 0x00100000;
+  std::vector<uint8_t> code(0x140, 0);
+
+  // +0x00: real svcQueryMemory thin stub (48 bytes):
+  //   push {r0,r1,r4,r5,r6}; svc #2; ldr r6,[sp]; str r1,[r6]; str r2,[r6,#4];
+  //   str r3,[r6,#8]; str r4,[r6,#12]; ldr r6,[sp,#4]; str r5,[r6];
+  //   add sp,sp,#8; pop {r4,r5,r6}; bx lr
+  put32(code, 0x00,
+        {0xE92D0073, 0xEF000002, 0xE59D6000, 0xE5861000, 0xE5862004, 0xE5863008,
+         0xE586400C, 0xE59D6004, 0xE5865000, 0xE28DD008, 0xE8BD0070, 0xE12FFF1E});
+
+  // +0x40: real svcExitProcess thin stub: svc #3 ; bx lr
+  put32(code, 0x40, {0xEF000003, 0xE12FFF1E});
+
+  // +0x60: inlined CTR IPC client method (short 1-block function with TLS write + inlined svc #0x32):
+  //   push {r4, lr}             (E92D4010)
+  //   mrc  p15, 0, r4, c13,c0,3 (EE1D4F70)
+  //   ldr  r0, [pc, #0x24]      (E59F0024 -> +0x68+8+0x24 = +0x94: 0x00010002)
+  //   str  r0, [r4, #0x80]!     (E5A40080)
+  //   mov  r0, #0x20            (E3A00020)
+  //   str  r0, [r4, #0x4]       (E5840004)
+  //   mov  r0, #0x10            (E3A00010)
+  //   svc  #0x32                (EF000032)
+  //   tst  r0, #0x80000000      (E3100102)
+  //   ldreq r0, [r4, #0x4]      (05940004)
+  //   pop  {r4, pc}             (E8BD8010)
+  //   nop, nop
+  //   .word 0x00010002          (@ +0x94: cmd_id=0x0001, norm=0, trans=2)
+  put32(code, 0x60,
+        {0xE92D4010, 0xEE1D4F70, 0xE59F0024, 0xE5A40080, 0xE3A00020, 0xE5840004,
+         0xE3A00010, 0xEF000032, 0xE3100102, 0x05940004, 0xE8BD8010, 0xE1A00000,
+         0xE1A00000, 0x00010002});
+
+  auto view = make_view(ctr, base, code);
+  view->AddFunctionForAnalysis(ctr, base + 0x00);
+  view->AddFunctionForAnalysis(ctr, base + 0x40);
+  view->AddFunctionForAnalysis(ctr, base + 0x60);
+  view->UpdateAnalysisAndWait();
+
+  // 1. svcQueryMemory retains CtrMemoryInfo* and named parameters across analysis.
+  auto f_qm = view->GetAnalysisFunction(ctr, base + 0x00);
+  REQUIRE(f_qm != nullptr);
+  auto s_qm = view->GetSymbolByAddress(base + 0x00);
+  REQUIRE(s_qm != nullptr);
+  CHECK_MSG(s_qm->GetShortName() == "svcQueryMemory", "s_qm=" << s_qm->GetShortName());
+  auto t_qm = f_qm->GetType();
+  REQUIRE(t_qm != nullptr);
+  CHECK_MSG(t_qm->GetString().find("CtrMemoryInfo") != std::string::npos, "t_qm=" << t_qm->GetString());
+  const auto qm_params = f_qm->GetParameterVariables().GetValue();
+  REQUIRE(qm_params.size() == 3);
+  CHECK_MSG(f_qm->GetVariableName(qm_params[0]) == "info", "p0=" << f_qm->GetVariableName(qm_params[0]));
+
+  // 2. svcExitProcess retains noreturn.
+  auto f_ex = view->GetAnalysisFunction(ctr, base + 0x40);
+  REQUIRE(f_ex != nullptr);
+  auto s_ex = view->GetSymbolByAddress(base + 0x40);
+  REQUIRE(s_ex != nullptr);
+  CHECK_MSG(s_ex->GetShortName() == "svcExitProcess", "s_ex=" << s_ex->GetShortName());
+  CHECK_MSG(!f_ex->CanReturn().GetValue(), "svcExitProcess should be noreturn");
+
+  // 3. Inlined IPC client method is NOT misnamed as svcSendSyncRequest, yet STILL gets its IPC tag.
+  auto f_ipc = view->GetAnalysisFunction(ctr, base + 0x60);
+  REQUIRE(f_ipc != nullptr);
+  auto s_ipc = f_ipc->GetSymbol();
+  REQUIRE(s_ipc != nullptr);
+  CHECK_MSG(s_ipc->GetShortName().rfind("svcSendSyncRequest", 0) != 0,
+            "inlined IPC client method misnamed as SVC wrapper: " << s_ipc->GetShortName());
+  bool found_ipc_tag = false;
+  for (const auto& tref : f_ipc->GetAutoAddressTagsInRange(ctr->GetArchitecture(), base + 0x60, base + 0x94)) {
+    if (tref.tag && tref.tag->GetData() == "CTR IPC 0x0001 (0, 2)") found_ipc_tag = true;
+  }
+  CHECK_MSG(found_ipc_tag, "expected 'CTR IPC 0x0001 (0, 2)' tag on inlined IPC method");
 }
 
 TEST_CASE("3DS CTR IPC annotation tags constant CTR_IPC_CMD writes on svcSendSyncRequest callers") {

@@ -39,7 +39,29 @@ bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
   return true;
 }
 
-// Inspects a small linear function for a thin SDK SVC stub pattern.
+bool is_stack_addr(const LowLevelILInstruction& expr, uint32_t sp_reg) {
+  if (expr.operation == LLIL_REG) {
+    return expr.GetSourceRegister<LLIL_REG>() == sp_reg;
+  }
+  if (expr.operation == LLIL_ADD || expr.operation == LLIL_SUB) {
+    const auto l = expr.GetLeftExpr();
+    const auto r = expr.GetRightExpr();
+    if (l.operation == LLIL_REG && l.GetSourceRegister<LLIL_REG>() == sp_reg &&
+        (r.operation == LLIL_CONST || r.operation == LLIL_CONST_PTR)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_return_reg(Architecture* arch, uint32_t reg, bool nx64) {
+  if (nx64) {
+    return reg == arch->GetRegisterByName("x0") || reg == arch->GetRegisterByName("w0");
+  }
+  return reg == arch->GetRegisterByName("r0");
+}
+
+// Inspects a small linear leaf function for a thin SDK SVC stub pattern.
 std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn) {
   if (!view || !fn) return std::nullopt;
   auto plat = fn->GetPlatform();
@@ -59,6 +81,10 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
   auto llil = fn->GetLowLevelIL();
   if (!llil) return std::nullopt;
 
+  const bool nx64 = is_nx64_platform(plat);
+  const uint32_t sp_reg = arch->GetStackPointerRegister();
+  const uint32_t lr_reg = arch->GetLinkRegister();
+
   size_t svc_count = 0;
   size_t svc_idx = 0;
   uint64_t svc_addr = 0;
@@ -67,19 +93,39 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
   const size_t n = llil->GetInstructionCount();
   for (size_t i = 0; i < n; ++i) {
     const auto instr = llil->GetInstruction(i);
-    if (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL) return std::nullopt;
+    // Thin SVC stubs are pure register/stack wrappers: never call, tailcall, or invoke TLS/CP15 intrinsics.
+    if (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL ||
+        instr.operation == LLIL_INTRINSIC) {
+      return std::nullopt;
+    }
     if (instr.operation == LLIL_SYSCALL) {
       ++svc_count;
       svc_idx = i;
       svc_addr = instr.address;
-    } else if (svc_count == 1 && i > svc_idx && instr.operation == LLIL_STORE) {
-      has_post_store = true;
+    } else if (svc_count == 0) {
+      if (instr.operation == LLIL_IF) return std::nullopt;
+      if (instr.operation == LLIL_PUSH) {
+        const auto src = instr.GetSourceExpr<LLIL_PUSH>();
+        if (src.operation == LLIL_REG && src.GetSourceRegister<LLIL_REG>() == lr_reg) {
+          return std::nullopt;
+        }
+      } else if (instr.operation == LLIL_STORE) {
+        if (!is_stack_addr(instr.GetDestExpr<LLIL_STORE>(), sp_reg)) return std::nullopt;
+      }
+    } else if (svc_count == 1 && i > svc_idx) {
+      if (instr.operation == LLIL_STORE) {
+        has_post_store = true;
+      } else if (instr.operation == LLIL_SET_REG &&
+                 is_return_reg(arch, instr.GetDestRegister<LLIL_SET_REG>(), nx64) &&
+                 instr.GetSourceExpr<LLIL_SET_REG>().operation == LLIL_LOAD) {
+        // IPC client methods read a response word into r0/x0 after svc; thin stubs return the kernel Result.
+        return std::nullopt;
+      }
     }
   }
   if (svc_count != 1) return std::nullopt;
 
   // Decode exact raw `svc #imm` immediate from the instruction bytes.
-  const bool nx64 = is_nx64_platform(plat);
   const bool thumb = arch->GetName().rfind("thumb", 0) == 0;
   uint32_t imm = 0;
   if (nx64) {
@@ -354,7 +400,7 @@ void run_svc_wrappers(Ref<AnalysisContext> ctx) {
     if (!fn->HasUserType()) {
       if (auto c_type = build_wrapper_type(view, plat, matched->raw_imm, svc_type, entry->library,
                                            matched->has_post_svc_store)) {
-        fn->SetAutoType(c_type);
+        fn->ApplyAutoDiscoveredType(c_type);
       }
     }
 

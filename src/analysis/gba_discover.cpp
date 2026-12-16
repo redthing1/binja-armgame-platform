@@ -415,7 +415,6 @@ bool register_gba_discover_activity(Workflow* moduleWorkflow) {
     "description": "Adds non-invasive IWRAM Copy tags for BIOS CpuSet/CpuFastSet and DMA3 transfers from ROM to IWRAM.",
     "role": "action",
     "eligibility": {
-      "runOnce": true,
       "predicates": [
         {
           "type": "platform",

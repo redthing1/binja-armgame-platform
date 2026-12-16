@@ -282,7 +282,6 @@ bool register_ipc_annotate_activity(Workflow* moduleWorkflow) {
     "description": "Adds non-invasive IPC tags for constant 3DS CTR and Switch NX CMIF command IDs on svcSendSyncRequest callers.",
     "role": "action",
     "eligibility": {
-      "runOnce": true,
       "predicates": [
         {
           "type": "platform",
