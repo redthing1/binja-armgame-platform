@@ -18,7 +18,17 @@ class GbaPlatform : public Platform {
  public:
   GbaPlatform(Architecture* arch, const std::string& name) : Platform(arch, name) {}
 
-  void BinaryViewInit(BinaryView* view) override { define_gba_types(view); }
+  void BinaryViewInit(BinaryView* view) override {
+    define_gba_types(view);
+    if (view && view->GetFile() && !view->GetFile()->IsBackedByDatabase()) {
+      // Unpartitioned GBA ROMs interleave code and assets; disable blind Itanium RTTI
+      // and pointer sweeps in favor of armgame's strict ARMv4T/Thumb-1 gbaDiscover pass.
+      auto settings = Settings::Instance();
+      settings->Set("analysis.rtti.rttiAnalysis", false, view);
+      settings->Set("analysis.rtti.vftAnalysis", false, view);
+      settings->Set("analysis.pointerSweep.autorun", false, view);
+    }
+  }
 
   void AdjustTypeParserInput(Ref<TypeParser> parser, std::vector<std::string>& arguments,
                              std::vector<std::pair<std::string, std::string>>&) override {
