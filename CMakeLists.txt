@@ -39,7 +39,11 @@ set_target_properties(armv7_upstream PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
 )
-target_compile_options(armv7_upstream PRIVATE -w)
+if(MSVC)
+  target_compile_options(armv7_upstream PRIVATE /W0)
+else()
+  target_compile_options(armv7_upstream PRIVATE -w)
+endif()
 
 add_library(armgame_backend STATIC
   src/arch/isa_filter.cpp
@@ -76,16 +80,28 @@ set_target_properties(armgame_backend PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
 )
-target_compile_options(armgame_backend PRIVATE -Wall -Wextra -Werror)
+if(MSVC)
+  target_compile_options(armgame_backend PRIVATE /W4 /WX)
+else()
+  target_compile_options(armgame_backend PRIVATE -Wall -Wextra -Werror)
+endif()
 
 if(ARMGAME_SANITIZE)
-  target_compile_options(armgame_backend PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-  target_link_options(armgame_backend PUBLIC -fsanitize=address,undefined)
+  if(MSVC)
+    target_compile_options(armgame_backend PRIVATE /fsanitize=address)
+  else()
+    target_compile_options(armgame_backend PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(armgame_backend PUBLIC -fsanitize=address,undefined)
+  endif()
 endif()
 
 add_library(binja_armgame_platform SHARED src/plugin.cpp)
 target_link_libraries(binja_armgame_platform PRIVATE armgame_backend)
-target_compile_options(binja_armgame_platform PRIVATE -Wall -Wextra -Werror)
+if(MSVC)
+  target_compile_options(binja_armgame_platform PRIVATE /W4 /WX)
+else()
+  target_compile_options(binja_armgame_platform PRIVATE -Wall -Wextra -Werror)
+endif()
 set_target_properties(binja_armgame_platform PROPERTIES
   PREFIX ""
   CXX_VISIBILITY_PRESET hidden
@@ -111,7 +127,11 @@ if(BUILD_TESTING)
   )
   target_include_directories(armgame_platform_test PRIVATE test)
   target_link_libraries(armgame_platform_test PRIVATE armgame_backend)
-  target_compile_options(armgame_platform_test PRIVATE -Wall -Wextra -Werror)
+  if(MSVC)
+    target_compile_options(armgame_platform_test PRIVATE /W4 /WX)
+  else()
+    target_compile_options(armgame_platform_test PRIVATE -Wall -Wextra -Werror)
+  endif()
   set_target_properties(armgame_platform_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
   )
