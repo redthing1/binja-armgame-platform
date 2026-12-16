@@ -187,6 +187,22 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
         continue;
       }
     }
+
+    // 4. AArch64 Switch local PLT veneers (`adrp x16; ldr x17, [x16,#off]; add x16; br x17`).
+    if (is_nx64 &&
+        (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL || instr.operation == LLIL_JUMP)) {
+      const auto dest = instr.GetDestExpr();
+      if (dest.operation != LLIL_CONST_PTR && dest.operation != LLIL_CONST) continue;
+      const uint64_t target = static_cast<uint64_t>(dest.GetConstant());
+      if (auto resolved = resolve_aarch64_plt_veneer(view, target)) {
+        llil->ReplaceExpr(dest.exprIndex, llil->ConstPointer(8, *resolved));
+        if (!view->GetAnalysisFunction(plat, *resolved)) {
+          view->AddFunctionForAnalysis(plat, *resolved);
+        }
+        changed = true;
+        continue;
+      }
+    }
   }
 
   if (changed) {

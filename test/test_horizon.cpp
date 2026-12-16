@@ -251,4 +251,60 @@ TEST_CASE("Switch NX64 SVC wrappers and CMIF SFCI IPC annotation work end-to-end
   CHECK_MSG(found_cmif, "expected 'CMIF cmd 0x1e' tag on NX64 caller, hlil:\n" << dump_hlil(caller));
 }
 
+TEST_CASE("Switch NX64 local PLT veneers resolve directly and annotate 64-bit packed SFCI CMIF requests") {
+  auto nx64 = Platform::GetByName("nx-aarch64");
+  REQUIRE(nx64 != nullptr);
+  const uint64_t base = 0x7100000000ULL;
+  std::vector<uint8_t> code(0x1000, 0);
+
+  // Local target @ +0x200: nn::sf::hipc::SendSyncRequest (svc #0x21 ; ret)
+  put32(code, 0x200, {0xD4000421, 0xD65F03C0});
+
+  // Local PLT thunk @ +0x100 -> GOT @ +0x800 (same 4KB page, offset 0x800):
+  //   adrp x16, +0           (90000010)
+  //   ldr  x17, [x16, #0x800](F9440211 -> imm12 = 0x100 => 0xF9400211 | (0x100 << 10) = 0xF9440211)
+  //   add  x16, x16, #0x800  (91200210 -> imm12 = 0x800 => 0x91000210 | (0x800 << 10) = 0x91200210)
+  //   br   x17               (D61F0220)
+  put32(code, 0x100, {0x90000010, 0xF9440211, 0x91200210, 0xD61F0220});
+
+  // Write local target address (base + 0x200) into GOT slot @ +0x800.
+  const uint64_t target_addr = base + 0x200;
+  for (size_t i = 0; i < 8; ++i) {
+    code[0x800 + i] = static_cast<uint8_t>((target_addr >> (i * 8)) & 0xFFU);
+  }
+
+  // Caller @ +0x00: writes 64-bit packed SFCI+ver1 (0x0000000149434653) and constant cmd_id 0x2A,
+  // then calls through the local PLT stub @ +0x100:
+  //   stp  x29, x30, [sp, #-16]!  (A9BF7BFD)
+  //   mrs  x1, tpidrro_el0        (D53BD061)
+  //   movz x2, #0x4653            (D288CA62)
+  //   movk x2, #0x4943, lsl #16   (F2A92862)
+  //   movk x2, #0x1, lsl #32      (F2C00022)
+  //   movz x3, #0x2A              (D2800543)
+  //   stp  x2, x3, [x1, #0x10]    (A9010C22)
+  //   bl   +0x100                 (at 0x1C: delta = +0xE4 => imm26 = 0x39 => 94000039)
+  //   ldp  x29, x30, [sp], #16    (A8C17BFD)
+  //   ret                         (D65F03C0)
+  put32(code, 0x00,
+        {0xA9BF7BFD, 0xD53BD061, 0xD288CA62, 0xF2A92862, 0xF2C00022, 0xD2800543, 0xA9010C22, 0x94000039, 0xA8C17BFD,
+         0xD65F03C0});
+
+  auto view = make_view(nx64, base, code);
+  view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", target_addr));
+  view->AddFunctionForAnalysis(nx64, base + 0x00);
+  view->UpdateAnalysisAndWait();
+
+  auto caller = view->GetAnalysisFunction(nx64, base + 0x00);
+  REQUIRE(caller != nullptr);
+  const std::string hlil = dump_hlil(caller);
+  CHECK_MSG(hlil.find("SendSyncRequest") != std::string::npos,
+            "expected local AArch64 PLT veneer to resolve directly to SendSyncRequest, got:\n" << hlil);
+
+  bool found_cmif = false;
+  for (const auto& tref : caller->GetAutoAddressTagsInRange(nx64->GetArchitecture(), base, base + 0x40)) {
+    if (tref.tag && tref.tag->GetData() == "CMIF cmd 0x2a") found_cmif = true;
+  }
+  CHECK_MSG(found_cmif, "expected 'CMIF cmd 0x2a' tag for 64-bit packed SFCI+ver1, hlil:\n" << hlil);
+}
+
 } // namespace

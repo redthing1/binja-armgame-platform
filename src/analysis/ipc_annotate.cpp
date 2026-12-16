@@ -54,6 +54,7 @@ bool is_send_sync_call(BinaryView* view, Platform* plat, const MediumLevelILInst
       if (auto sym = view->GetSymbolByAddress(target)) {
         const std::string name = sym->GetShortName();
         if (name.rfind("svcSendSyncRequest", 0) == 0) return true;
+        if (!is_ctr && name.find("SendSyncRequest") != std::string::npos) return true;
       }
     }
   }
@@ -190,10 +191,15 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
   }
 }
 
+bool is_sfci_magic(uint64_t val) {
+  return (val & 0xFFFFFFFFULL) == kCmifMagicSfci && (val >> 32) <= 1ULL;
+}
+
 void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunction> mlil) {
   auto arch = fn->GetArchitecture();
   bool calls_send_sync = false;
   bool saw_sfci = false;
+  bool tagged_cmd = false;
   uint64_t sfci_addr = 0;
   std::optional<int64_t> sfci_off;
   Variable sfci_base;
@@ -217,7 +223,7 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
     if (ins.operation == MLIL_CALL || ins.operation == MLIL_CALL_UNTYPED) {
       const auto params = ins.GetParameterExprs();
       if (params.size() >= 2 && decompose_ptr_offset(params[0], base, off)) {
-        if (auto cval = eval_const(params[1]); cval && static_cast<uint32_t>(*cval) == kCmifMagicSfci) {
+        if (auto cval = eval_const(params[1]); cval && is_sfci_magic(*cval)) {
           saw_sfci = true;
           sfci_addr = ins.address;
           has_sfci_base = true;
@@ -228,13 +234,24 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
       }
     }
 
+    // Stack-staged CmifInHeader (`var = 0x149434653` copied into TLS via memcpy).
+    if (ins.operation == MLIL_SET_VAR) {
+      if (auto cval = eval_const(ins.GetSourceExpr<MLIL_SET_VAR>()); cval && is_sfci_magic(*cval)) {
+        saw_sfci = true;
+        sfci_addr = ins.address;
+        has_sfci_base = false;
+        sfci_off = std::nullopt;
+        continue;
+      }
+    }
+
     MediumLevelILInstruction src;
     if (!extract_store(ins, base, off, src)) continue;
     auto cval = eval_const(src);
     if (!cval) continue;
     const uint64_t val = *cval;
 
-    if (static_cast<uint32_t>(val) == kCmifMagicSfci) {
+    if (is_sfci_magic(val)) {
       saw_sfci = true;
       sfci_addr = ins.address;
       has_sfci_base = true;
@@ -249,7 +266,12 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
       oss << "CMIF cmd 0x" << std::hex << cmd_id;
       add_ipc_tag(view, fn, arch, sfci_addr, oss.str());
       saw_sfci = false;
+      tagged_cmd = true;
     }
+  }
+
+  if (saw_sfci && !tagged_cmd) {
+    add_ipc_tag(view, fn, arch, sfci_addr, "CMIF request");
   }
 }
 

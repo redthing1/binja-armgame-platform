@@ -23,6 +23,16 @@ bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
   return true;
 }
 
+bool read_u64(BinaryView* view, uint64_t addr, uint64_t& out) {
+  uint8_t b[8];
+  if (view->Read(b, addr, 8) != 8) return false;
+  out = static_cast<uint64_t>(b[0]) | (static_cast<uint64_t>(b[1]) << 8) |
+        (static_cast<uint64_t>(b[2]) << 16) | (static_cast<uint64_t>(b[3]) << 24) |
+        (static_cast<uint64_t>(b[4]) << 32) | (static_cast<uint64_t>(b[5]) << 40) |
+        (static_cast<uint64_t>(b[6]) << 48) | (static_cast<uint64_t>(b[7]) << 56);
+  return true;
+}
+
 bool is_exec_addr(BinaryView* view, uint64_t addr) {
   auto seg = view->GetSegmentAt(addr);
   return seg && (seg->GetFlags() & SegmentExecutable) != 0;
@@ -228,6 +238,34 @@ std::optional<ResolvedVeneer> resolve_veneer(BinaryView* view, uint64_t entry, b
 
   if (!resolved_any) return std::nullopt;
   return ResolvedVeneer{cur, cur_thumb};
+}
+
+std::optional<uint64_t> resolve_aarch64_plt_veneer(BinaryView* view, uint64_t entry) {
+  if (!view || (entry & 3ULL) != 0ULL) return std::nullopt;
+  uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+  if (!read_u32(view, entry, w0) || !read_u32(view, entry + 4, w1) ||
+      !read_u32(view, entry + 8, w2) || !read_u32(view, entry + 12, w3)) {
+    return std::nullopt;
+  }
+  // adrp x16, page ; ldr x17, [x16, #off] ; add x16, x16, #off ; br x17
+  if ((w0 & 0x9F00001FU) != 0x90000010U) return std::nullopt;
+  if ((w1 & 0xFFC003FFU) != 0xF9400211U) return std::nullopt;
+  if ((w2 & 0xFFC003FFU) != 0x91000210U) return std::nullopt;
+  if (w3 != 0xD61F0220U) return std::nullopt;
+
+  const uint64_t imm21 =
+      (static_cast<uint64_t>((w0 >> 5) & 0x7FFFFU) << 2) | static_cast<uint64_t>((w0 >> 29) & 0x3U);
+  const int64_t simm = (imm21 & 0x100000ULL) ? static_cast<int64_t>(imm21 | ~0x1FFFFFULL)
+                                             : static_cast<int64_t>(imm21);
+  const uint64_t page = (entry & ~0xFFFULL) + static_cast<uint64_t>(simm << 12);
+  const uint64_t got_off = static_cast<uint64_t>((w1 >> 10) & 0xFFFU) << 3;
+  const uint64_t add_off = static_cast<uint64_t>((w2 >> 10) & 0xFFFU);
+  if (add_off != got_off) return std::nullopt;
+
+  uint64_t dst = 0;
+  if (!read_u64(view, page + got_off, dst)) return std::nullopt;
+  if (dst == entry || (dst & 3ULL) != 0ULL || !is_exec_addr(view, dst)) return std::nullopt;
+  return dst;
 }
 
 } // namespace armgame::analysis

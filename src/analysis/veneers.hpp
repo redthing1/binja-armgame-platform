@@ -24,4 +24,8 @@ std::optional<uint8_t> match_call_via(BinaryNinja::BinaryView* view, uint64_t ta
 std::optional<ResolvedVeneer> resolve_veneer(BinaryNinja::BinaryView* view, uint64_t entry,
                                              bool entry_thumb, bool is_armv4t);
 
+// Live-byte resolution for AArch64 local PLT thunks (`adrp x16; ldr x17, [x16,#off]; add x16; br x17`)
+// whose GOT slot resolves to an executable target inside the view.
+std::optional<uint64_t> resolve_aarch64_plt_veneer(BinaryNinja::BinaryView* view, uint64_t entry);
+
 } // namespace armgame::analysis
