@@ -201,9 +201,10 @@ void analyze_nx_module_elf(NxModuleImage& mod);
 // Populates `got_slots` (resolved GOT/JMPREL slot VAs -> target VAs, excluding TLSDESC) and `externs`
 // (unresolved symbol names -> synthetic .extern VAs starting at `extern_base + W`).
 struct NxLinkResult {
-  std::unordered_map<uint64_t, uint64_t> got_targets;       // got_va -> resolved target VA
-  std::unordered_map<uint64_t, std::string> got_sym_names;  // got_va -> symbol name
-  std::unordered_map<std::string, uint64_t> extern_symbols; // unresolved name -> .extern VA
+  std::unordered_map<uint64_t, uint64_t> got_targets;          // got_va -> resolved target VA
+  std::unordered_map<uint64_t, std::string> got_sym_names;     // got_va -> symbol name
+  std::unordered_map<std::string, uint64_t> extern_symbols;    // unresolved name -> .extern VA
+  std::unordered_map<std::string, uint64_t> extern_slot_sizes; // unresolved name -> reserved bytes
   uint64_t extern_end_va = 0;
   size_t relocs_applied = 0;
 };

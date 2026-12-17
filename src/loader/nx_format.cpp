@@ -4,6 +4,7 @@
 #include <cstring>
 #include <set>
 
+#include "loader/common.hpp"
 #include "loader/decompress.hpp"
 #include "util.hpp"
 
@@ -784,18 +785,37 @@ void analyze_nx_module_elf(NxModuleImage& mod) {
   mod.dyn = std::move(dyn);
 }
 
+namespace {
+
+bool is_nx_symbol_reloc(uint32_t rtype, bool is_64bit) {
+  if (is_64bit) {
+    return rtype == 257U /* R_AARCH64_ABS64 */ || rtype == 1025U /* R_AARCH64_GLOB_DAT */ ||
+           rtype == 1026U /* R_AARCH64_JUMP_SLOT */ || rtype == 258U /* R_AARCH64_ABS32 */ ||
+           rtype == 260U /* R_AARCH64_PREL64 */ || rtype == 261U /* R_AARCH64_PREL32 */;
+  }
+  return rtype == 2U /* R_ARM_ABS32 */ || rtype == 3U /* R_ARM_REL32 */ ||
+         rtype == 21U /* R_ARM_GLOB_DAT */ || rtype == 22U /* R_ARM_JUMP_SLOT */;
+}
+
+int64_t decode_nx_reloc_addend(const NxModuleImage& mod, const NxReloc& r, bool is_64bit) {
+  if (is_64bit) {
+    return r.has_explicit_addend ? r.addend : 0;
+  }
+  if (r.type == 2U /* R_ARM_ABS32 */ || r.type == 3U /* R_ARM_REL32 */) {
+    return r.has_explicit_addend ? static_cast<int32_t>(r.addend)
+                                 : rd_i32_le(mod.flat.data() + r.offset);
+  }
+  return r.has_explicit_addend ? static_cast<int32_t>(r.addend) : 0;
+}
+
+} // namespace
+
 NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, uint64_t extern_base) {
   NxLinkResult res;
   const uint64_t w = is_64bit ? 8ULL : 4ULL;
-  uint64_t next_ext = extern_base + w;
-
-  auto alloc_extern = [&](const std::string& name) -> uint64_t {
-    if (auto it = res.extern_symbols.find(name); it != res.extern_symbols.end()) return it->second;
-    const uint64_t va = next_ext;
-    next_ext += w;
-    res.extern_symbols[name] = va;
-    return va;
-  };
+  const uint64_t max_slot = is_64bit ? 0x10000ULL : 0x1000ULL;
+  const uint64_t ext_va_limit = is_64bit ? (UINT64_MAX - 0x100000ULL) : 0xF0000000ULL;
+  ExternSlotAllocator ext_alloc(extern_base, w, ext_va_limit, max_slot);
 
   // Build global Horizon rtld export lookup (load order: rtld -> main -> wkc* -> subsdk* -> sdk).
   // First STB_GLOBAL wins; first STB_WEAK serves as fallback if no STB_GLOBAL exists in any module.
@@ -819,6 +839,23 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
       } else if (it->second.is_weak && !weak) {
         it->second = {va, false}; // STB_GLOBAL overrides earlier STB_WEAK!
       }
+    }
+  }
+
+  // Pre-scan symbol-bearing relocations so each .extern slot accommodates st_size, positive
+  // relocation addends (e.g., Itanium RTTI `_ZTV... + 0x10`), and vtable address points.
+  for (const auto& mod : mods) {
+    if (!mod.dyn) continue;
+    const auto& syms = mod.dyn->symbols;
+    for (const auto& r : mod.dyn->relocs) {
+      if (!is_nx_symbol_reloc(r.type, is_64bit)) continue;
+      if (r.offset > mod.flat.size() || mod.flat.size() - r.offset < 4U) continue;
+      if (r.sym_idx >= syms.size()) continue;
+      const auto& s = syms[r.sym_idx];
+      if (s.shndx != 0 || s.name.empty() || global_exports.find(s.name) != global_exports.end()) {
+        continue;
+      }
+      ext_alloc.reserve(s.name, s.size, decode_nx_reloc_addend(mod, r, is_64bit));
     }
   }
 
@@ -863,9 +900,7 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
     const auto& syms = mod.dyn->symbols;
 
     for (const auto& r : mod.dyn->relocs) {
-      if (r.type == 0U) continue;
-      if (is_64bit && (r.type == 1027U || r.type == 1032U || r.type == 1031U /* TLSDESC */)) continue;
-      if (!is_64bit && (r.type == 23U || r.type == 160U || r.type == 13U /* TLS_DESC */)) continue;
+      if (!is_nx_symbol_reloc(r.type, is_64bit)) continue;
       if (r.offset > mod.flat.size() || mod.flat.size() - r.offset < 4U) continue;
 
       const uint64_t place_va = mod.base_addr + r.offset;
@@ -887,15 +922,15 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
           } else if (s.shndx != 0) {
             sym_va = mod.base_addr + s.value;
           } else {
-            sym_va = alloc_extern(s.name);
+            sym_va = ext_alloc.alloc(s.name);
           }
         }
       }
       if (sym_va == 0) continue;
 
       uint8_t* dest = mod.flat.data() + r.offset;
+      const uint64_t add_u = static_cast<uint64_t>(decode_nx_reloc_addend(mod, r, is_64bit));
       if (is_64bit) {
-        const uint64_t add_u = r.has_explicit_addend ? static_cast<uint64_t>(r.addend) : 0ULL;
         switch (r.type) {
           case 257U: // R_AARCH64_ABS64
           case 1025U: // R_AARCH64_GLOB_DAT
@@ -929,10 +964,6 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
             break;
         }
       } else {
-        // AArch32: preserve in-place addend for REL!
-        const int32_t in_place = rd_i32_le(dest);
-        const int32_t add = r.has_explicit_addend ? static_cast<int32_t>(r.addend) : in_place;
-        const uint64_t add_u = static_cast<uint64_t>(static_cast<int64_t>(add));
         switch (r.type) {
           case 2U: // R_ARM_ABS32
             wr_u32_le(dest, static_cast<uint32_t>(sym_va + add_u));
@@ -945,8 +976,7 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
           case 21U: // R_ARM_GLOB_DAT
           case 22U: // R_ARM_JUMP_SLOT
           {
-            const uint32_t val = static_cast<uint32_t>(
-                r.has_explicit_addend ? (sym_va + static_cast<uint64_t>(r.addend)) : sym_va);
+            const uint32_t val = static_cast<uint32_t>(sym_va + add_u);
             wr_u32_le(dest, val);
             res.got_targets[place_va] = val;
             if (!sym_name.empty()) res.got_sym_names[place_va] = sym_name;
@@ -960,7 +990,9 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
     }
   }
 
-  res.extern_end_va = next_ext;
+  res.extern_symbols = ext_alloc.addrs();
+  res.extern_slot_sizes = ext_alloc.sizes();
+  res.extern_end_va = ext_alloc.end_va();
   return res;
 }
 

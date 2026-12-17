@@ -1,7 +1,9 @@
 #include "loader/decompress.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 
 #include "util.hpp"
 
@@ -14,15 +16,17 @@ std::optional<std::vector<uint8_t>> decompress_blz_core(const uint8_t* data, siz
                                                         size_t comp_size, size_t init_size,
                                                         size_t addl_size, size_t footer_len,
                                                         size_t max_out) {
-  if (!data || total_size < footer_len) return std::nullopt;
+  constexpr size_t kMaxObj = static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max());
+  const size_t limit = std::min<size_t>(max_out, kMaxObj);
+  if (!data || footer_len == 0 || total_size < footer_len || total_size > limit) return std::nullopt;
   if (comp_size < footer_len || comp_size > total_size) return std::nullopt;
   if (init_size < footer_len || init_size > comp_size) return std::nullopt;
-  if (addl_size > max_out || total_size > max_out - addl_size) return std::nullopt;
+  if (addl_size > limit - total_size) return std::nullopt;
 
   const size_t out_size = total_size + addl_size;
-  if (out_size > max_out) return std::nullopt;
-
   const size_t prefix_len = total_size - comp_size;
+  if (out_size == 0 || out_size > kMaxObj || prefix_len > kMaxObj) return std::nullopt;
+
   std::vector<uint8_t> out(out_size, 0);
   if (prefix_len > 0) {
     std::memcpy(out.data(), data, prefix_len);
@@ -73,7 +77,8 @@ std::optional<std::vector<uint8_t>> decompress_blz8(const uint8_t* data, size_t 
   const size_t comp_size = buffertop_and_bottom & 0x00FFFFFFU;
   const size_t init_size = (buffertop_and_bottom >> 24) & 0xFFU;
   if (comp_size == 0) {
-    if (size > max_out) return std::nullopt;
+    const size_t limit = std::min<size_t>(max_out, static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()));
+    if (size > limit) return std::nullopt;
     // Uncompressed (Nintendo SDK writes 0 footer if not compressed)
     return std::vector<uint8_t>(data, data + size);
   }
@@ -87,7 +92,8 @@ std::optional<std::vector<uint8_t>> decompress_blz12(const uint8_t* data, size_t
   const uint32_t init_size = rd_u32_le(data + size - 8U);
   const uint32_t addl_size = rd_u32_le(data + size - 4U);
   if (comp_size == 0) {
-    if (size > max_out) return std::nullopt;
+    const size_t limit = std::min<size_t>(max_out, static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()));
+    if (size > limit) return std::nullopt;
     return std::vector<uint8_t>(data, data + size);
   }
   return decompress_blz_core(data, size, comp_size, init_size, addl_size, 12U, max_out);
@@ -95,8 +101,9 @@ std::optional<std::vector<uint8_t>> decompress_blz12(const uint8_t* data, size_t
 
 std::optional<std::vector<uint8_t>> decompress_lz4_block(const uint8_t* src, size_t src_size,
                                                          size_t expected_out_size, size_t max_out) {
+  const size_t limit = std::min<size_t>(max_out, static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()));
   if (!src && src_size > 0) return std::nullopt;
-  if (expected_out_size > max_out) return std::nullopt;
+  if (expected_out_size > limit) return std::nullopt;
   std::vector<uint8_t> out;
   out.resize(expected_out_size);
   if (expected_out_size == 0) return out;

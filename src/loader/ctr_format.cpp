@@ -384,6 +384,24 @@ bool apply_cro_reloc(uint8_t* buf, size_t buf_len, uint32_t off, uint32_t patch_
   }
 }
 
+uint32_t cro_batch_max_pos_addend(const uint8_t* cro_raw, size_t cro_len, uint32_t batch_file_off) {
+  if (!cro_raw || batch_file_off == 0 || batch_file_off >= cro_len) return 0;
+  uint32_t max_add = 0;
+  uint64_t pos = batch_file_off;
+  for (size_t iter = 0; iter < 65536U && pos + 12ULL <= cro_len; ++iter, pos += 12ULL) {
+    const uint8_t rtype = cro_raw[pos + 4];
+    const bool is_end = cro_raw[pos + 5] != 0;
+    const int32_t addend = rd_i32_le(cro_raw + pos + 8);
+    if (addend > 0 && (rtype == 2U /* R_ARM_ABS32 */ || rtype == 3U /* R_ARM_REL32 */ ||
+                       rtype == 38U /* R_ARM_TARGET1 */ || rtype == 42U /* R_ARM_PREL31 */)) {
+      const uint32_t capped = std::min<uint32_t>(static_cast<uint32_t>(addend), 0x0FFCU);
+      if (capped > max_add) max_add = capped;
+    }
+    if (is_end) break;
+  }
+  return max_add;
+}
+
 size_t apply_cro_reloc_batch(const uint8_t* cro_raw, size_t cro_len, uint32_t batch_file_off,
                              uint32_t sym_va,
                              std::unordered_map<uint32_t, std::vector<uint8_t>>& seg_bufs,

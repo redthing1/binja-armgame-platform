@@ -199,20 +199,28 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
 
   if (!reopen) {
     const size_t ptr_sz = is_64bit ? 8U : 4U;
-    auto const_pvoid = Type::PointerType(ptr_sz, TypeBuilder(Type::VoidType()).SetConst(true).Finalize());
+    auto const_pvoid = Type::PointerType(ptr_sz, Type::VoidType(), true);
 
-    // 1. Define ExternalSymbols in .extern (demangled!).
+    // 1. Define ExternalSymbols in .extern (demangled, with function or slot-sized DataVars).
     for (const auto& [ename, eva] : linked.extern_symbols) {
-      define_maybe_demangled(view, ExternalSymbol, ename, eva, main_plat, false);
+      const auto sit = linked.extern_slot_sizes.find(ename);
+      const uint64_t slot_sz = (sit != linked.extern_slot_sizes.end()) ? sit->second : ptr_sz;
+      define_extern_symbol(view, ename, eva, slot_sz, ptr_sz, main_plat);
     }
 
-    // 2. Define const void* DataVars on resolved GOT slots so BN constant-folds GOT/PLT!
+    // 2. Define const pointer DataVars & ImportAddressSymbols on resolved GOT slots (without
+    //    appending "@got": BN renders @GOT automatically and derives PLT names from these symbols).
     for (const auto& [gva, target] : linked.got_targets) {
       (void)target;
-      view->DefineDataVariable(gva, const_pvoid);
+      Ref<Type> got_type = const_pvoid;
       if (auto sit = linked.got_sym_names.find(gva); sit != linked.got_sym_names.end()) {
-        view->DefineAutoSymbol(new Symbol(ImportAddressSymbol, sit->second + "@got", gva));
+        Ref<Type> dem_type =
+            define_maybe_demangled(view, ImportAddressSymbol, sit->second, gva, main_plat, false);
+        if (dem_type && dem_type->GetClass() == FunctionTypeClass) {
+          got_type = Type::PointerType(ptr_sz, dem_type, true);
+        }
       }
+      view->DefineDataVariable(gva, got_type);
     }
 
     // 3. Per-module symbols, unwind functions, init/fini arrays, PLT stubs, and metadata!

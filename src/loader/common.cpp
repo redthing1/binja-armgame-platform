@@ -8,6 +8,7 @@
 #include "loader/gba_view.hpp"
 #include "loader/nds_view.hpp"
 #include "loader/nx_view.hpp"
+#include "util.hpp"
 
 namespace armgame::loader {
 
@@ -89,9 +90,9 @@ void define_mmio_regs(BinaryView* view, const std::vector<armgame::data::MmioReg
   }
 }
 
-void define_maybe_demangled(BinaryView* view, BNSymbolType sym_type, const std::string& raw_name,
-                            uint64_t addr, Platform* target_plat, bool create_function) {
-  if (!view || raw_name.empty()) return;
+Ref<Type> define_maybe_demangled(BinaryView* view, BNSymbolType sym_type, const std::string& raw_name,
+                                 uint64_t addr, Platform* target_plat, bool create_function) {
+  if (!view || raw_name.empty()) return nullptr;
   Platform* plat = target_plat ? target_plat : view->GetDefaultPlatform().GetPtr();
 
   std::string short_name = raw_name;
@@ -123,6 +124,82 @@ void define_maybe_demangled(BinaryView* view, BNSymbolType sym_type, const std::
     if (fn && dem_type && dem_type->GetClass() == FunctionTypeClass && !fn->HasUserType()) {
       fn->SetAutoType(dem_type);
     }
+  }
+  return dem_type;
+}
+
+void define_extern_symbol(BinaryView* view, const std::string& raw_name, uint64_t addr,
+                          uint64_t slot_size, size_t ptr_size, Platform* target_plat) {
+  if (!view || raw_name.empty()) return;
+  Ref<Type> dem_type = define_maybe_demangled(view, ExternalSymbol, raw_name, addr, target_plat, false);
+  if (dem_type && dem_type->GetClass() == FunctionTypeClass) {
+    view->DefineDataVariable(addr, dem_type);
+  } else if (ptr_size > 0 && slot_size > ptr_size) {
+    view->DefineDataVariable(
+        addr, Type::ArrayType(Type::PointerType(ptr_size, Type::VoidType()), slot_size / ptr_size));
+  }
+}
+
+ExternSlotAllocator::ExternSlotAllocator(uint64_t base_va, uint64_t ptr_size, uint64_t va_limit,
+                                         uint64_t max_slot)
+    : m_base(base_va),
+      m_ptr_size(std::max<uint64_t>(ptr_size, 1ULL)),
+      m_limit(va_limit),
+      m_max_slot(std::max<uint64_t>(max_slot, m_ptr_size)) {
+  m_next = (m_base <= m_limit && m_ptr_size <= m_limit - m_base) ? (m_base + m_ptr_size) : m_base;
+}
+
+void ExternSlotAllocator::reserve(const std::string& name, uint64_t st_size, int64_t addend) {
+  if (name.empty()) return;
+  uint64_t need = m_ptr_size;
+  if (st_size > need) {
+    need = align_up64(std::min<uint64_t>(st_size, m_max_slot), m_ptr_size);
+  }
+  // Reserve >= 3*W for Itanium vtables/VTTs so runtime `&_ZTV + 2*W` via GOT never collides.
+  if (name.rfind("_ZTV", 0) == 0 || name.rfind("_ZTT", 0) == 0) {
+    need = std::max<uint64_t>(need, 3ULL * m_ptr_size);
+  }
+  if (addend > 0) {
+    const uint64_t max_add = (m_max_slot > m_ptr_size) ? (m_max_slot - m_ptr_size) : 0ULL;
+    const uint64_t capped_add = std::min<uint64_t>(static_cast<uint64_t>(addend), max_add);
+    need = std::max<uint64_t>(need, align_up64(capped_add + m_ptr_size, m_ptr_size));
+  }
+  auto& cur = m_needed[name];
+  if (need > cur) cur = need;
+}
+
+uint64_t ExternSlotAllocator::alloc(const std::string& name) {
+  if (auto it = m_addrs.find(name); it != m_addrs.end()) return it->second;
+  uint64_t slot = m_ptr_size;
+  if (auto sit = m_needed.find(name); sit != m_needed.end() && sit->second > slot) {
+    slot = sit->second;
+  }
+  if (m_next >= m_limit || slot > m_limit - m_next) {
+    slot = m_ptr_size;
+    if (m_next >= m_limit || slot > m_limit - m_next) return 0;
+  }
+  const uint64_t va = m_next;
+  m_next += slot;
+  m_addrs[name] = va;
+  m_sizes[name] = slot;
+  return va;
+}
+
+void ExternSlotAllocator::map_section(BinaryView* view) const {
+  if (!view || m_addrs.empty() || m_next <= m_base || m_limit <= m_base) return;
+  const uint64_t ext_len =
+      std::min<uint64_t>(align_up64(m_next - m_base, 0x1000ULL), m_limit - m_base);
+  if (ext_len == 0) return;
+  view->AddAutoSegment(m_base, ext_len, 0, 0, SegmentReadable);
+  view->AddAutoSection(".extern", m_base, ext_len, ExternalSectionSemantics);
+}
+
+void ExternSlotAllocator::define_symbols(BinaryView* view, Platform* target_plat) const {
+  if (!view) return;
+  for (const auto& [ename, eva] : m_addrs) {
+    const auto sit = m_sizes.find(ename);
+    const uint64_t slot_sz = (sit != m_sizes.end()) ? sit->second : m_ptr_size;
+    define_extern_symbol(view, ename, eva, slot_sz, static_cast<size_t>(m_ptr_size), target_plat);
   }
 }
 

@@ -414,12 +414,14 @@ TEST_CASE("Switch NXEXE v2 multi-NSO rtld cross-links main PLT into sdk, runs eh
   const std::string mhlil = dump_hlil(main_fn);
   CHECK_MSG(mhlil.find("MountRomImpl") != std::string::npos || mhlil.find("0x77") != std::string::npos,
             "expected main BTI PLT call to cross-link into sdk nn::fs::MountRomImpl, got:\n" << mhlil);
-  // Verify sdk's demangled MountRomImpl symbol exists in sdk.text!
+  // Verify sdk's demangled MountRomImpl symbol exists in sdk.text and no @got duplicates exist!
   auto sdk_sec = bv->GetSectionByName("sdk.text");
   REQUIRE(sdk_sec != nullptr);
   auto sdk_sym = bv->GetSymbolByAddress(sdk_sec->GetStart() + 0x20ULL);
   CHECK_MSG(sdk_sym && sdk_sym->GetFullName().find("MountRomImpl") != std::string::npos,
             "expected demangled nn::fs::MountRomImpl in sdk.text");
+  CHECK_MSG(bv->GetSymbolsOfType(ImportedFunctionSymbol).size() == 1U,
+            "expected single ImportedFunctionSymbol in multi-NSO cross-linked view");
 
   // Verify NPDM metadata persisted!
   auto npdm_md = bv->QueryMetadata("nx.npdm");
@@ -483,6 +485,199 @@ TEST_CASE("P0 regressions: nx64 svcSendSyncRequest x0 width, aapcs-vfp Rule C.4,
   CHECK_MSG(vh.find("arg2") != std::string::npos && vh.find("arg3") != std::string::npos &&
                 vh.find("is_unordered") != std::string::npos,
             "expected VFPv2 FPSCR float comparison preserved across intervening subs, got:\n" << vh);
+}
+
+TEST_CASE("Switch NSO0 GOT/PLT has no duplicate @got ImportedFunctionSymbols and .extern reserves RTTI/addend slots") {
+  // Build a standalone 64-bit Switch NSO0 with:
+  // - 2 classic 4-insn PLT stubs (triggering BN's built-in AArch64 RecognizeELFPLTEntries):
+  //   * +0x80 -> GOT +0x2200 -> `_Znwm` (mangled C++)
+  //   * +0x90 -> GOT +0x2208 -> `malloc` (plain C)
+  // - Entry @ +0x20 calling `_Znwm(0x40)` via PLT +0x80
+  // - RELA ABS64 relocs into .extern:
+  //   * +0x2300: `_ZTVN10__cxxabiv117__class_type_infoE` + 0x10 (Itanium RTTI vtable address point)
+  //   * +0x2308: `ext_foo` + 0
+  //   * +0x2310: `ext_bar` + 0
+  //   * +0x2318: `ext_table` + 0x28
+  //   * +0x2320: `ext_tail` + 0
+  std::vector<uint8_t> flat(0x3000, 0);
+  put32(flat, 0x00, {0x14000008, 0x100}); // b +0x20; mod0_off = 0x100
+
+  // Entry @ +0x20: stp x29, x30, [sp, #-16]!; mov x0, #0x40; bl +0x80; ldp x29, x30, [sp], #16; ret
+  // +0x28 -> +0x80: delta = +0x58 => imm26 = 0x16 => 0x94000016
+  put32(flat, 0x20, {0xA9BF7BFD, 0xD2800800, 0x94000016, 0xA8C17BFD, 0xD65F03C0});
+
+  // Classic 4-insn PLT stub #1 @ +0x80 -> GOT @ +0x2200 (2 pages ahead: adrp x16, +0x2000 = 0xD0000010)
+  put32(flat, 0x80, {0xD0000010, 0xF9410211, 0x91080210, 0xD61F0220});
+  // Classic 4-insn PLT stub #2 @ +0x90 -> GOT @ +0x2208 (ldr [x16, #0x208] -> imm12=0x41 -> 0xF9410611; add #0x208 -> 0x91082210)
+  put32(flat, 0x90, {0xD0000010, 0xF9410611, 0x91082210, 0xD61F0220});
+
+  // MOD0 @ +0x100
+  std::memcpy(flat.data() + 0x100, "MOD0", 4);
+  wr_u32_le(flat.data() + 0x104, 0x2000 - 0x100); // dynamic @ +0x2000
+  wr_u32_le(flat.data() + 0x108, 0x3000 - 0x100); // bss_start
+  wr_u32_le(flat.data() + 0x10C, 0x3000 - 0x100); // bss_end
+
+  // .dynstr @ +0x1000
+  const std::vector<std::string> sym_names = {
+      "_Znwm",
+      "malloc",
+      "_ZTVN10__cxxabiv117__class_type_infoE",
+      "ext_foo",
+      "ext_bar",
+      "ext_table",
+      "ext_tail",
+  };
+  std::vector<uint32_t> name_offs;
+  size_t spos = 1;
+  flat[0x1000] = 0;
+  for (const auto& nm : sym_names) {
+    name_offs.push_back(static_cast<uint32_t>(spos));
+    std::memcpy(flat.data() + 0x1000 + spos, nm.c_str(), nm.size() + 1);
+    spos += nm.size() + 1;
+  }
+
+  // .dynsym @ +0x1200 (1 null + 7 undefined symbols)
+  for (size_t i = 0; i < sym_names.size(); ++i) {
+    uint8_t* sp = flat.data() + 0x1200 + (i + 1) * 24U;
+    wr_u32_le(sp + 0, name_offs[i]);
+    const uint8_t stype = (i < 2) ? 2U /* STT_FUNC */ : 1U /* STT_OBJECT */;
+    sp[4] = static_cast<uint8_t>((1U << 4) | stype);
+    sp[5] = 0;
+    wr_u16_le(sp + 6, 0); // SHN_UNDEF
+    wr_u64_le(sp + 8, 0);
+    wr_u64_le(sp + 16, 0);
+  }
+
+  // .hash @ +0x1400 (nbucket=1, nchain=8)
+  wr_u32_le(flat.data() + 0x1400, 1);
+  wr_u32_le(flat.data() + 0x1404, 8);
+
+  // .rela.dyn @ +0x1500 (5 ABS64 relocations in order: _ZTV +0x10, ext_foo, ext_bar, ext_table +0x28, ext_tail)
+  auto write_rela = [&](size_t off, uint64_t r_off, uint32_t sym_idx, uint32_t rtype, int64_t add) {
+    uint8_t* rp = flat.data() + off;
+    wr_u64_le(rp + 0, r_off);
+    wr_u64_le(rp + 8, (static_cast<uint64_t>(sym_idx) << 32) | rtype);
+    wr_u64_le(rp + 16, static_cast<uint64_t>(add));
+  };
+  write_rela(0x1500 + 0 * 24, 0x2300ULL, 3, 257U, 0x10); // _ZTV... + 0x10
+  write_rela(0x1500 + 1 * 24, 0x2308ULL, 4, 257U, 0);    // ext_foo
+  write_rela(0x1500 + 2 * 24, 0x2310ULL, 5, 257U, 0);    // ext_bar
+  write_rela(0x1500 + 3 * 24, 0x2318ULL, 6, 257U, 0x28); // ext_table + 0x28
+  write_rela(0x1500 + 4 * 24, 0x2320ULL, 7, 257U, 0);    // ext_tail
+
+  // .rela.plt (JMPREL) @ +0x1600 (2 JUMP_SLOT relocations: _Znwm, malloc)
+  write_rela(0x1600 + 0 * 24, 0x2200ULL, 1, 1026U, 0);
+  write_rela(0x1600 + 1 * 24, 0x2208ULL, 2, 1026U, 0);
+
+  // .dynamic @ +0x2000
+  size_t dpos = 0x2000;
+  auto push_dyn = [&](uint64_t tag, uint64_t val) {
+    wr_u64_le(flat.data() + dpos, tag);
+    wr_u64_le(flat.data() + dpos + 8, val);
+    dpos += 16;
+  };
+  push_dyn(4, 0x1400);    // DT_HASH
+  push_dyn(5, 0x1000);    // DT_STRTAB
+  push_dyn(10, 0x200);    // DT_STRSZ
+  push_dyn(6, 0x1200);    // DT_SYMTAB
+  push_dyn(11, 24);       // DT_SYMENT
+  push_dyn(7, 0x1500);    // DT_RELA
+  push_dyn(8, 5 * 24);    // DT_RELASZ
+  push_dyn(9, 24);        // DT_RELAENT
+  push_dyn(3, 0x2200);    // DT_PLTGOT
+  push_dyn(23, 0x1600);   // DT_JMPREL
+  push_dyn(2, 2 * 24);    // DT_PLTRELSZ
+  push_dyn(20, 7);        // DT_PLTREL = DT_RELA
+  push_dyn(0, 0);
+
+  // Wrap into an uncompressed NSO0 file (0x100 header + flat).
+  std::vector<uint8_t> nso(0x100 + flat.size(), 0);
+  std::memcpy(nso.data(), "NSO0", 4);
+  wr_u32_le(nso.data() + 0x10, 0x100);  wr_u32_le(nso.data() + 0x14, 0x0000); wr_u32_le(nso.data() + 0x18, 0x1000);
+  wr_u32_le(nso.data() + 0x20, 0x1100); wr_u32_le(nso.data() + 0x24, 0x1000); wr_u32_le(nso.data() + 0x28, 0x1000);
+  wr_u32_le(nso.data() + 0x30, 0x2100); wr_u32_le(nso.data() + 0x34, 0x2000); wr_u32_le(nso.data() + 0x38, 0x1000);
+  wr_u32_le(nso.data() + 0x60, 0x1000); // text fsz
+  wr_u32_le(nso.data() + 0x64, 0x1000); // ro fsz
+  wr_u32_le(nso.data() + 0x68, 0x1000); // data fsz
+  std::memcpy(nso.data() + 0x100, flat.data(), flat.size());
+
+  auto vt = BinaryViewType::GetByName("Switch NSO0");
+  REQUIRE(vt != nullptr);
+  auto raw = new BinaryData(new FileMetadata(), nso.data(), nso.size());
+  REQUIRE(vt->IsTypeValidForData(raw));
+  auto bv = vt->Create(raw);
+  REQUIRE(bv && bv->Init());
+
+  // Type `.data + 0x300` as a pointer so BN generates data xrefs for the RTTI vtable pointer!
+  bv->DefineDataVariable(0x7100002300ULL, Type::PointerType(8, Type::VoidType()));
+  bv->UpdateAnalysisAndWait();
+
+  // 1. Verify NO duplicate ImportedFunctionSymbols and NO `@got` suffix on GOT/PLT symbols!
+  auto plt_syms = bv->GetSymbolsOfType(ImportedFunctionSymbol);
+  CHECK_MSG(plt_syms.size() == 2U,
+            "expected exactly 2 ImportedFunctionSymbols (no @got duplicates), got " << plt_syms.size());
+  for (const auto& s : bv->GetSymbols()) {
+    CHECK_MSG(s->GetRawName().find("@got") == std::string::npos,
+              "unexpected @got suffix in symbol raw name: " << s->GetRawName());
+  }
+  auto plt1_syms = bv->GetSymbols(0x7100000080ULL, 1);
+  CHECK_MSG(plt1_syms.size() == 1U && plt1_syms[0]->GetRawName() == "_Znwm",
+            "expected single demangled _Znwm ImportedFunctionSymbol at PLT #1");
+  auto got1 = bv->GetSymbolByAddress(0x7100002200ULL);
+  REQUIRE(got1 != nullptr);
+  CHECK_MSG(got1->GetType() == ImportAddressSymbol && got1->GetRawName() == "_Znwm" &&
+                got1->GetShortName() == "operator new",
+            "expected demangled ImportAddressSymbol _Znwm at GOT #1, got raw=" << got1->GetRawName()
+                                                                                << " short=" << got1->GetShortName());
+
+  // Verify caller HLIL recovers full `operator new(0x40)` prototype across PLT!
+  auto nx64 = Platform::GetByName("nx-aarch64");
+  auto entry_fn = bv->GetAnalysisFunction(nx64, 0x7100000020ULL);
+  REQUIRE(entry_fn != nullptr);
+  const std::string ehlil = dump_hlil(entry_fn);
+  CHECK_MSG(ehlil.find("operator new") != std::string::npos && ehlil.find("0x40") != std::string::npos,
+            "expected caller HLIL to show operator new(0x40), got:\n" << ehlil);
+
+  // 2. Verify single .extern section and RTTI vtable / positive-addend slot spacing (ZERO collisions!).
+  size_t extern_sec_count = 0;
+  for (const auto& sec : bv->GetSections()) {
+    if (sec->GetName() == ".extern") ++extern_sec_count;
+  }
+  CHECK_MSG(extern_sec_count == 1U, "expected single .extern section, got " << extern_sec_count);
+  auto ext_sec = bv->GetSectionByName(".extern");
+  REQUIRE(ext_sec != nullptr);
+  auto ztv_sym = bv->GetSymbolByRawName("_ZTVN10__cxxabiv117__class_type_infoE");
+  auto foo_sym = bv->GetSymbolByRawName("ext_foo");
+  auto bar_sym = bv->GetSymbolByRawName("ext_bar");
+  auto tbl_sym = bv->GetSymbolByRawName("ext_table");
+  auto tail_sym = bv->GetSymbolByRawName("ext_tail");
+  REQUIRE(ztv_sym && foo_sym && bar_sym && tbl_sym && tail_sym);
+  CHECK_MSG(ztv_sym->GetAddress() >= ext_sec->GetStart() && ztv_sym->GetAddress() < ext_sec->GetEnd(),
+            "expected _ZTV ExternalSymbol to stay inside loader .extern section");
+
+  uint8_t ptr_buf[8]{};
+  REQUIRE(bv->Read(ptr_buf, 0x7100002300ULL, 8) == 8);
+  const uint64_t rtti_ptr = rd_u64_le(ptr_buf);
+  CHECK_MSG(rtti_ptr == ztv_sym->GetAddress() + 0x10ULL,
+            "expected RTTI pointer == &_ZTV + 0x10, got rtti_ptr=" << std::hex << rtti_ptr
+            << " ztv=" << ztv_sym->GetAddress() << " foo=" << foo_sym->GetAddress()
+            << " bar=" << bar_sym->GetAddress());
+  CHECK_MSG(rtti_ptr < foo_sym->GetAddress() && rtti_ptr < bar_sym->GetAddress(),
+            "expected &_ZTV + 0x10 strictly before following .extern symbols");
+  CHECK_MSG(bv->GetSymbolByAddress(rtti_ptr) == nullptr,
+            "expected no colliding .extern symbol at &_ZTV + 0x10");
+  CHECK_MSG(bv->GetDataReferences(foo_sym->GetAddress()).empty() &&
+                bv->GetDataReferences(bar_sym->GetAddress()).empty(),
+            "expected zero spurious data xrefs to unrelated .extern symbols");
+  DataVariable ztv_dv;
+  CHECK_MSG(bv->GetDataVariableAtAddress(rtti_ptr, ztv_dv) && ztv_dv.address == ztv_sym->GetAddress(),
+            "expected DataVariable at &_ZTV + 0x10 to resolve back to _ZTV start");
+
+  REQUIRE(bv->Read(ptr_buf, 0x7100002318ULL, 8) == 8);
+  const uint64_t tbl_ptr = rd_u64_le(ptr_buf);
+  CHECK_MSG(tbl_ptr == tbl_sym->GetAddress() + 0x28ULL, "expected table pointer == &ext_table + 0x28");
+  CHECK_MSG(tbl_ptr < tail_sym->GetAddress(), "expected &ext_table + 0x28 strictly before ext_tail");
+  CHECK_MSG(bv->GetSymbolByAddress(tbl_ptr) == nullptr, "expected no colliding symbol at &ext_table + 0x28");
 }
 
 } // namespace

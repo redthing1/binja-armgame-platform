@@ -85,6 +85,12 @@ void map_ctr_userland_pages(BinaryView* view, bool reopen, const CtrExHeaderInfo
   }
 }
 
+ExternSlotAllocator make_ctr_extern_allocator(uint32_t after_va) {
+  const uint32_t base = align_up32(after_va, 0x1000U);
+  const uint32_t limit = (base < 0x1FF80000U) ? 0x1FF80000U : 0xF0000000U;
+  return ExternSlotAllocator(base, 4U, limit, 0x1000U);
+}
+
 void define_cro_symbol(BinaryView* view, Platform* arm_plat, Platform* thumb_plat,
                        const std::string& name, uint32_t raw_va, bool is_code_seg) {
   if (raw_va == 0) return;
@@ -317,15 +323,24 @@ class CxiExeView : public BinaryView {
     }
 
     // Reserve non-exec .extern table for any still-unresolved CRO imports.
-    uint32_t next_ext_va = align_up32(next_cro_va, 0x1000U) + 4U;
-    std::unordered_map<std::string, uint32_t> extern_slots;
-    auto get_or_alloc_extern = [&](const std::string& name) -> uint32_t {
-      if (auto it = extern_slots.find(name); it != extern_slots.end()) return it->second;
-      const uint32_t va = next_ext_va;
-      next_ext_va += 4U;
-      extern_slots[name] = va;
-      return va;
-    };
+    ExternSlotAllocator ext_tbl = make_ctr_extern_allocator(next_cro_va);
+    for (const auto& lm : loaded_mods) {
+      if (lm.is_crs) continue;
+      for (const auto& imp : lm.img.named_imports) {
+        ext_tbl.reserve(imp.name, 0, cro_batch_max_pos_addend(lm.raw_ptr, lm.raw_len, imp.batch_offset));
+      }
+      for (const auto& imod : lm.img.import_modules) {
+        for (const auto& ii : imod.indexed_imports) {
+          ext_tbl.reserve(imod.module_name + "_idx_" + std::to_string(ii.export_index), 0,
+                          cro_batch_max_pos_addend(lm.raw_ptr, lm.raw_len, ii.batch_offset));
+        }
+        for (const auto& ai : imod.anon_imports) {
+          ext_tbl.reserve(imod.module_name + "_seg" + std::to_string(ai.seg_index) + "_" +
+                              hex_u32(ai.seg_offset),
+                          0, cro_batch_max_pos_addend(lm.raw_ptr, lm.raw_len, ai.batch_offset));
+        }
+      }
+    }
 
     // Apply CRO internal, named, indexed, anonymous, and static-anonymous relocations!
     const LoadedModule* crs_loaded = (!loaded_mods.empty() && loaded_mods[0].is_crs) ? &loaded_mods[0] : nullptr;
@@ -356,8 +371,10 @@ class CxiExeView : public BinaryView {
             target_va = it2->second;
           }
         }
-        if (target_va == 0) target_va = get_or_alloc_extern(imp.name);
-        apply_cro_reloc_batch(lm.raw_ptr, lm.raw_len, imp.batch_offset, target_va, lm.seg_bufs, lm.seg_bases);
+        if (target_va == 0) target_va = static_cast<uint32_t>(ext_tbl.alloc(imp.name));
+        if (target_va != 0) {
+          apply_cro_reloc_batch(lm.raw_ptr, lm.raw_len, imp.batch_offset, target_va, lm.seg_bufs, lm.seg_bases);
+        }
       }
 
       // 3. Per-module indexed & anonymous imports
@@ -378,9 +395,12 @@ class CxiExeView : public BinaryView {
             }
           }
           if (target_va == 0) {
-            target_va = get_or_alloc_extern(imod.module_name + "_idx_" + std::to_string(ii.export_index));
+            target_va = static_cast<uint32_t>(
+                ext_tbl.alloc(imod.module_name + "_idx_" + std::to_string(ii.export_index)));
           }
-          apply_cro_reloc_batch(lm.raw_ptr, lm.raw_len, ii.batch_offset, target_va, lm.seg_bufs, lm.seg_bases);
+          if (target_va != 0) {
+            apply_cro_reloc_batch(lm.raw_ptr, lm.raw_len, ii.batch_offset, target_va, lm.seg_bufs, lm.seg_bases);
+          }
         }
         for (const auto& ai : imod.anon_imports) {
           uint32_t target_va = 0;
@@ -391,10 +411,12 @@ class CxiExeView : public BinaryView {
             }
           }
           if (target_va == 0) {
-            target_va = get_or_alloc_extern(imod.module_name + "_seg" + std::to_string(ai.seg_index) +
-                                            "_" + hex_u32(ai.seg_offset));
+            target_va = static_cast<uint32_t>(ext_tbl.alloc(
+                imod.module_name + "_seg" + std::to_string(ai.seg_index) + "_" + hex_u32(ai.seg_offset)));
           }
-          apply_cro_reloc_batch(lm.raw_ptr, lm.raw_len, ai.batch_offset, target_va, lm.seg_bufs, lm.seg_bases);
+          if (target_va != 0) {
+            apply_cro_reloc_batch(lm.raw_ptr, lm.raw_len, ai.batch_offset, target_va, lm.seg_bufs, lm.seg_bases);
+          }
         }
       }
 
@@ -442,12 +464,7 @@ class CxiExeView : public BinaryView {
       }
     }
 
-    if (!extern_slots.empty()) {
-      const uint32_t ext_base = align_up32(next_cro_va, 0x1000U);
-      const uint32_t ext_len = align_up32(next_ext_va - ext_base, 0x1000U);
-      AddAutoSegment(ext_base, ext_len, 0, 0, SegmentReadable);
-      AddAutoSection(".extern", ext_base, ext_len, ExternalSectionSemantics);
-    }
+    ext_tbl.map_section(this);
 
     map_ctr_userland_pages(this, reopen, exh ? &*exh : nullptr);
 
@@ -485,9 +502,7 @@ class CxiExeView : public BinaryView {
         }
       }
 
-      for (const auto& [ename, eva] : extern_slots) {
-        define_maybe_demangled(this, ExternalSymbol, ename, eva, arm_plat, false);
-      }
+      ext_tbl.define_symbols(this, arm_plat);
 
       // Apply bundled optional symbols.
       for (const auto& sym : hdr.symbols) {
@@ -601,38 +616,45 @@ class Cro0View : public BinaryView {
     }
 
     // Non-exec .extern table for external/unresolved imports.
-    const uint32_t ext_base = align_up32(next_va, 0x1000U);
-    uint32_t next_ext = ext_base + 4U;
-    std::unordered_map<std::string, uint32_t> externs;
-    auto alloc_ext = [&](const std::string& name) -> uint32_t {
-      if (auto it = externs.find(name); it != externs.end()) return it->second;
-      const uint32_t va = next_ext;
-      next_ext += 4U;
-      externs[name] = va;
-      return va;
-    };
-
+    ExternSlotAllocator ext_tbl = make_ctr_extern_allocator(next_va);
     for (const auto& imp : cro.named_imports) {
-      apply_cro_reloc_batch(bytes, len, imp.batch_offset, alloc_ext(imp.name), seg_bufs, seg_bases);
+      ext_tbl.reserve(imp.name, 0, cro_batch_max_pos_addend(bytes, len, imp.batch_offset));
     }
     for (const auto& imod : cro.import_modules) {
       for (const auto& ii : imod.indexed_imports) {
-        apply_cro_reloc_batch(bytes, len, ii.batch_offset,
-                              alloc_ext(imod.module_name + "_idx_" + std::to_string(ii.export_index)),
-                              seg_bufs, seg_bases);
+        ext_tbl.reserve(imod.module_name + "_idx_" + std::to_string(ii.export_index), 0,
+                        cro_batch_max_pos_addend(bytes, len, ii.batch_offset));
       }
       for (const auto& ai : imod.anon_imports) {
-        apply_cro_reloc_batch(bytes, len, ai.batch_offset,
-                              alloc_ext(imod.module_name + "_seg" + std::to_string(ai.seg_index) + "_" +
-                                        hex_u32(ai.seg_offset)),
-                              seg_bufs, seg_bases);
+        ext_tbl.reserve(imod.module_name + "_seg" + std::to_string(ai.seg_index) + "_" +
+                            hex_u32(ai.seg_offset),
+                        0, cro_batch_max_pos_addend(bytes, len, ai.batch_offset));
       }
     }
     for (const auto& sai : cro.static_anon_imports) {
-      apply_cro_reloc_batch(bytes, len, sai.batch_offset,
-                            alloc_ext("static_seg" + std::to_string(sai.seg_index) + "_" +
-                                      hex_u32(sai.seg_offset)),
-                            seg_bufs, seg_bases);
+      ext_tbl.reserve("static_seg" + std::to_string(sai.seg_index) + "_" + hex_u32(sai.seg_offset),
+                      0, cro_batch_max_pos_addend(bytes, len, sai.batch_offset));
+    }
+
+    auto apply_ext_batch = [&](const std::string& name, uint32_t batch_off) {
+      if (const uint32_t va = static_cast<uint32_t>(ext_tbl.alloc(name)); va != 0) {
+        apply_cro_reloc_batch(bytes, len, batch_off, va, seg_bufs, seg_bases);
+      }
+    };
+    for (const auto& imp : cro.named_imports) apply_ext_batch(imp.name, imp.batch_offset);
+    for (const auto& imod : cro.import_modules) {
+      for (const auto& ii : imod.indexed_imports) {
+        apply_ext_batch(imod.module_name + "_idx_" + std::to_string(ii.export_index), ii.batch_offset);
+      }
+      for (const auto& ai : imod.anon_imports) {
+        apply_ext_batch(imod.module_name + "_seg" + std::to_string(ai.seg_index) + "_" +
+                            hex_u32(ai.seg_offset),
+                        ai.batch_offset);
+      }
+    }
+    for (const auto& sai : cro.static_anon_imports) {
+      apply_ext_batch("static_seg" + std::to_string(sai.seg_index) + "_" + hex_u32(sai.seg_offset),
+                      sai.batch_offset);
     }
 
     std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
@@ -662,11 +684,7 @@ class Cro0View : public BinaryView {
       }
     }
 
-    if (!externs.empty()) {
-      const uint32_t ext_len = align_up32(next_ext - ext_base, 0x1000U);
-      AddAutoSegment(ext_base, ext_len, 0, 0, SegmentReadable);
-      AddAutoSection(".extern", ext_base, ext_len, ExternalSectionSemantics);
-    }
+    ext_tbl.map_section(this);
 
     map_ctr_userland_pages(this, reopen);
 
@@ -723,9 +741,7 @@ class Cro0View : public BinaryView {
           }
         }
       }
-      for (const auto& [ename, eva] : externs) {
-        define_maybe_demangled(this, ExternalSymbol, ename, eva, arm_plat, false);
-      }
+      ext_tbl.define_symbols(this, arm_plat);
 
       if (m_entry_point != 0) {
         SetCommentForAddress(m_entry_point, "3DS CRO0 Module: " +

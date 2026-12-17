@@ -183,6 +183,9 @@ bool decode_cro_tag(uint32_t tag, uint32_t& seg_index, uint32_t& seg_offset);
 bool apply_cro_reloc(uint8_t* buf, size_t buf_len, uint32_t off, uint32_t patch_va,
                      uint8_t reloc_type, uint32_t sym_va, int32_t addend);
 
+// Walk a CRO relocation batch and return the largest positive addend (capped to 0xFFC) for .extern sizing.
+uint32_t cro_batch_max_pos_addend(const uint8_t* cro_raw, size_t cro_len, uint32_t batch_file_off);
+
 // Walk and apply a CRO relocation batch starting at `batch_file_off` inside raw CRO bytes `cro_raw`.
 size_t apply_cro_reloc_batch(const uint8_t* cro_raw, size_t cro_len, uint32_t batch_file_off,
                              uint32_t sym_va,

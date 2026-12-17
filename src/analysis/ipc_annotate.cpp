@@ -25,7 +25,6 @@ using namespace BinaryNinja;
 
 namespace {
 
-constexpr uint32_t kCtrSvcConnectToPort = 0x2D;
 constexpr uint32_t kCtrSvcSendSyncRequest = 0x32;
 constexpr uint32_t kCtrSrvGetServiceHandleHdr = 0x00050100U;
 constexpr uint64_t kCtrTls0CmdBufAddr = 0x1FF82080ULL;
