@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "binaryninjaapi.h"
@@ -12,9 +13,16 @@ namespace armgame {
 constexpr uint32_t kArm64SysregTpidrroEl0 = 56963;
 
 class Aarch64TlsHook : public BinaryNinja::ArchitectureHook {
+  std::unordered_set<uint32_t> m_scalar_fp_regs;
+  uint32_t m_v[32]{};
+
  public:
   explicit Aarch64TlsHook(BinaryNinja::Architecture* base);
 
+  std::vector<uint32_t> GetFullWidthRegisters() override;
+  BNRegisterInfo GetRegisterInfo(uint32_t reg) override;
+  bool GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
+                                BinaryNinja::LowLevelILFunction& il) override;
   std::vector<uint32_t> GetAllIntrinsics() override;
   std::string GetIntrinsicName(uint32_t intrinsic) override;
   std::vector<BinaryNinja::NameAndType> GetIntrinsicInputs(uint32_t intrinsic) override;

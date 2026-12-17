@@ -1,3 +1,4 @@
+#include "analysis/switch_helpers.hpp"
 #include "test_harness.hpp"
 #include "test_helpers.hpp"
 
@@ -85,8 +86,8 @@ TEST_CASE("Thumb-to-ARM and ARM-to-Thumb veneers resolve directly to target func
   put16(code, 0x20, {0x4778, 0x46C0});
   put32(code, 0x24, {0xEA000005});
 
-  // ARM target @ 0x08000040 (`arm_leaf`): mov r0, #42 ; bx lr
-  put32(code, 0x40, {0xE3A0002A, 0xE12FFF1E});
+  // ARM target @ 0x08000040 (`arm_leaf`): add r0, r0, #42 ; bx lr
+  put32(code, 0x40, {0xE280002A, 0xE12FFF1E});
 
   // ARM caller @ 0x08000050: push {lr} ; bl veneer_a2t (0x08000060) ; pop {pc}
   //   At 0x54: pc = 0x5C, target = 0x60 => delta = 4 => imm24 = 1 => 0xEB000001
@@ -96,8 +97,8 @@ TEST_CASE("Thumb-to-ARM and ARM-to-Thumb veneers resolve directly to target func
   //   ldr ip, [pc, #0] ; bx ip ; .word (0x08000070 | 1)
   put32(code, 0x60, {0xE59FC000, 0xE12FFF1C, static_cast<uint32_t>((base + 0x70) | 1U)});
 
-  // Thumb target @ 0x08000070 (`thumb_leaf`): movs r0, #7 ; bx lr
-  put16(code, 0x70, {0x2007, 0x4770});
+  // Thumb target @ 0x08000070 (`thumb_leaf`): adds r0, #7 ; bx lr
+  put16(code, 0x70, {0x3007, 0x4770});
 
   auto view = make_view(gbaThumb, base, code);
   view->DefineAutoSymbol(new Symbol(FunctionSymbol, "arm_leaf", base + 0x40));
@@ -110,6 +111,11 @@ TEST_CASE("Thumb-to-ARM and ARM-to-Thumb veneers resolve directly to target func
   const std::string ha = dump_hlil(view->GetAnalysisFunction(gbaArm, base + 0x50));
   CHECK_MSG(ht.find("arm_leaf") != std::string::npos, "Thumb->ARM veneer failed, hlil:\n" << ht);
   CHECK_MSG(ha.find("thumb_leaf") != std::string::npos, "ARM->Thumb veneer failed, hlil:\n" << ha);
+  // Verify discovered targets use the exact target mode platform (`gba-arm` / `gba-thumb`)!
+  CHECK_MSG(view->GetAnalysisFunction(gbaArm, base + 0x40) != nullptr,
+            "GBA Thumb->ARM veneer must discover target on gba-arm");
+  CHECK_MSG(view->GetAnalysisFunction(gbaThumb, base + 0x70) != nullptr,
+            "GBA ARM->Thumb veneer must discover target on gba-thumb");
 }
 
 TEST_CASE("ARMCC __ARM_common_switch8 recovers Pass-1 CFG, table DataVar, and HLIL switch without symbols") {
@@ -262,6 +268,139 @@ TEST_CASE("Thumb-1 inline ldrb+add pc jump table and NDS7 BIOS_CustomHalt 1-arg 
   REQUIRE(f1 && f3);
   CHECK_MSG(f1->GetType()->GetParameters().size() == 1, "mov r2,r0 + swi 0x1F must be 1-arg CustomHalt");
   CHECK_MSG(f3->GetType()->GetParameters().size() == 3, "direct swi 0x1F must remain 3-arg CustomHalt");
+}
+
+TEST_CASE("User overrides halt multi-hop veneer folding and mixed Thumb->ARM BIOS SWI shims are recognized") {
+  // 1. Multi-hop ARM veneer chain: caller -> hop1 (+0x20) -> hop2 (+0x40, user-named!) -> leaf (+0x60).
+  //    Folding must stop at the user-annotated intermediate hop (+0x40) rather than skipping to +0x60!
+  auto gbaArm = Platform::GetByName("gba-arm");
+  auto gbaThumb = Platform::GetByName("gba-thumb");
+  REQUIRE(gbaArm && gbaThumb);
+  const uint64_t base = 0x08000000ULL;
+  std::vector<uint8_t> code(0x80, 0);
+  // +0x00 caller: push {lr}; bl +0x20; pop {pc}
+  put32(code, 0x00, {0xE92D4000U, 0xEB000005U, 0xE8BD8000U});
+  // +0x20 hop1: ldr ip, [pc, #0]; bx ip; .word base+0x40
+  put32(code, 0x20, {0xE59FC000U, 0xE12FFF1CU, static_cast<uint32_t>(base + 0x40)});
+  // +0x40 hop2 (user-overridden!): ldr ip, [pc, #0]; bx ip; .word base+0x60
+  put32(code, 0x40, {0xE59FC000U, 0xE12FFF1CU, static_cast<uint32_t>(base + 0x60)});
+  // +0x60 leaf: add r0, r0, #9; bx lr
+  put32(code, 0x60, {0xE2800009U, 0xE12FFF1EU});
+
+  auto v = make_view(gbaArm, base, code);
+  v->DefineUserSymbol(new Symbol(FunctionSymbol, "user_mid_stub", base + 0x40));
+  v->DefineAutoSymbol(new Symbol(FunctionSymbol, "leaf_impl", base + 0x60));
+  v->AddFunctionForAnalysis(gbaArm, base + 0x00);
+  v->UpdateAnalysisAndWait();
+  const std::string h = dump_hlil(v->GetAnalysisFunction(gbaArm, base + 0x00));
+  CHECK_MSG(h.find("user_mid_stub") != std::string::npos,
+            "multi-hop veneer folding skipped user-annotated intermediate stub:\n" << h);
+  CHECK_MSG(h.find("leaf_impl") == std::string::npos,
+            "caller should target user_mid_stub, not leaf_impl:\n" << h);
+
+  // 2. Mixed Thumb->ARM BIOS SWI wrapper: `bx pc; nop; swi #0x0B0000; bx lr` (BIOS_CpuSet)!
+  std::vector<uint8_t> swi_code(0x20, 0);
+  put16(swi_code, 0x00, {0x4778U, 0x46C0U}); // bx pc; nop
+  put32(swi_code, 0x04, {0xEF0B0000U, 0xE12FFF1EU}); // swi #0x0B0000; bx lr
+  auto sv = make_view(gbaThumb, base, swi_code);
+  sv->AddFunctionForAnalysis(gbaThumb, base);
+  sv->UpdateAnalysisAndWait();
+  auto sfn = sv->GetAnalysisFunction(gbaThumb, base);
+  auto sym = sv->GetSymbolByAddress(base);
+  CHECK_MSG(sym && sym->GetShortName() == "BIOS_CpuSet",
+            "mixed Thumb->ARM SWI wrapper was not recognized as BIOS_CpuSet (got "
+                << (sym ? sym->GetShortName() : "<none>")
+                << ", bbs=" << (sfn ? sfn->GetBasicBlocks().size() : 0)
+                << ", hlil=\n" << (sfn ? dump_hlil(sfn) : "<null>") << ")");
+}
+
+TEST_CASE("Thumb ARMCC switch helper (tbl_reg!=r0) and ARM/Thumb inline switch clobber guards") {
+  auto gbaArm = Platform::GetByName("gba-arm");
+  auto gbaThumb = Platform::GetByName("gba-thumb");
+  REQUIRE(gbaArm && gbaThumb);
+
+  // 1. Thumb-mode ARMCC __ARM_common_switch8 helper using `mov r1, lr` (tbl_reg == 1 != r0) -> structural detection!
+  {
+    const uint64_t base = 0x08000000ULL;
+    std::vector<uint8_t> code(0x80, 0);
+    // Helper @ +0x40 (Thumb):
+    //   push {r1, r2}   (B406, distinct from GCC B402/B403)
+    //   mov  r1, lr     (4671)
+    //   subs r1, #1     (3901)
+    //   ldrb r2, [r1,#0](780A, bits[5:3] == 1 for tbl_reg=r1)
+    //   cmp  r0, r2     (4290)
+    //   bcs  +2         (D201)
+    //   ldrb r2, [r1,r0](5C0A)
+    //   add  lr, r2     (4496)
+    //   pop  {r1, r2}   (BC06)
+    //   bx   lr         (4770)
+    put16(code, 0x40, {0xB406U, 0x4671U, 0x3901U, 0x780AU, 0x4290U, 0xD201U, 0x5C0AU, 0x4496U, 0xBC06U, 0x4770U});
+    auto v = make_view(gbaThumb, base, code, true);
+    const auto helpers = armgame::analysis::detect_and_store_switch_helpers(v);
+    bool found = false;
+    for (const auto& h : helpers) {
+      if (h.address == base + 0x40 && h.kind == armgame::analysis::SwitchHelperKind::ArmccSwitch8 &&
+          h.index_reg == 0U) {
+        found = true;
+      }
+    }
+    CHECK_MSG(found, "Thumb-mode ARMCC switch helper with tbl_reg=r1 must be structurally detected");
+  }
+
+  // 2. Inline ARM `ldrls pc, [pc, r0, lsl #2]` with intervening `ldrh r4, [r5]` (L=1, bit20=1, NOT flag-setting!)
+  //    MUST recover the switch; while intervening `mov r0, r4` (writes idx_reg r0) MUST NOT recover!
+  {
+    const uint64_t base = 0x08000000ULL;
+    auto build_arm_sw = [&](uint32_t middle_insn) {
+      std::vector<uint8_t> code(0x80, 0);
+      // +0x00: cmp r0, #1          (E3500001)
+      // +0x04: <middle_insn>
+      // +0x08: ldrls pc, [pc, r0, lsl #2] (979FF100)  table_va = +0x10
+      // +0x0C: bx lr               (E12FFF1E)
+      // +0x10: .word base+0x20, base+0x28
+      // +0x20: mov r0, #1; bx lr
+      // +0x28: mov r0, #2; bx lr
+      put32(code, 0x00, {0xE3500001U, middle_insn, 0x979FF100U, 0xE12FFF1EU,
+                         static_cast<uint32_t>(base + 0x20), static_cast<uint32_t>(base + 0x28)});
+      put32(code, 0x20, {0xE3A00001U, 0xE12FFF1EU, 0xE3A00002U, 0xE12FFF1EU});
+      auto v = make_view(gbaArm, base, code);
+      v->AddFunctionForAnalysis(gbaArm, base);
+      v->UpdateAnalysisAndWait();
+      return v;
+    };
+    // Benign `ldrh r4, [r5]` (0xE1D540B0: op_class=0, bit20=1 (L), bit7=1, bit4=1, op2=1)
+    auto v_ok = build_arm_sw(0xE1D540B0U);
+    auto f_ok = v_ok->GetAnalysisFunction(gbaArm, base);
+    REQUIRE(f_ok != nullptr);
+    CHECK_MSG(f_ok->GetIndirectBranchesAt(gbaArm->GetArchitecture(), base + 0x08).size() == 2U,
+              "benign LDRH between CMP and LDRLS PC must NOT abort ARM inline switch recovery");
+
+    // Clobbering `mov r0, r4` (0xE1A00004: overwrites idx_reg r0 without setting flags!)
+    auto v_clob = build_arm_sw(0xE1A00004U);
+    auto f_clob = v_clob->GetAnalysisFunction(gbaArm, base);
+    REQUIRE(f_clob != nullptr);
+    CHECK_MSG(f_clob->GetIndirectBranchesAt(gbaArm->GetArchitecture(), base + 0x08).empty(),
+              "intervening mov r0, r4 (clobbering idx_reg) must abort ARM inline switch recovery");
+
+    // Clobbering `swp r0, r4, [r5]` (0xE1050094), `vmrs apsr_nzcv, fpscr` (0xEEF1FA10),
+    // and `vmov r0, r1, d0` (0xEC510B10) must abort ARM inline switch recovery.
+    for (uint32_t clob_w : {0xE1050094U, 0xEEF1FA10U, 0xEC510B10U}) {
+      auto ctrArm = Platform::GetByName("ctr-arm11");
+      REQUIRE(ctrArm != nullptr);
+      std::vector<uint8_t> code(0x80, 0);
+      put32(code, 0x00, {0xE3500001U, clob_w, 0x979FF100U, 0xE12FFF1EU,
+                         static_cast<uint32_t>(base + 0x20), static_cast<uint32_t>(base + 0x28)});
+      put32(code, 0x20, {0xE3A00001U, 0xE12FFF1EU, 0xE3A00002U, 0xE12FFF1EU});
+      auto vc = make_view(ctrArm, base, code);
+      vc->AddFunctionForAnalysis(ctrArm, base);
+      vc->UpdateAnalysisAndWait();
+      auto fc = vc->GetAnalysisFunction(ctrArm, base);
+      REQUIRE(fc != nullptr);
+      REQUIRE(fc->GetBasicBlockAtAddress(ctrArm->GetArchitecture(), base + 0x08) != nullptr);
+      CHECK_MSG(fc->GetIndirectBranchesAt(ctrArm->GetArchitecture(), base + 0x08).empty(),
+                "intervening clobber word 0x" << std::hex << clob_w << " must abort ARM inline switch recovery");
+    }
+  }
 }
 
 } // namespace

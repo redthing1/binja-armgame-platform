@@ -4,7 +4,7 @@
 #include <cstring>
 #include <set>
 
-#include "loader/common.hpp"
+#include "analysis/veneers.hpp"
 #include "loader/decompress.hpp"
 #include "util.hpp"
 
@@ -12,18 +12,11 @@ namespace armgame::loader {
 
 namespace {
 
-std::string read_cstr_bounded(const uint8_t* base, size_t total_len, size_t off, size_t max_len = 1024) {
-  if (!base || off >= total_len) return {};
-  const size_t avail = std::min<size_t>(total_len - off, max_len);
-  const char* p = reinterpret_cast<const char*>(base + off);
-  return std::string(p, strnlen(p, avail));
-}
-
 void parse_kac_descriptors(const uint8_t* kac, size_t kac_len, std::vector<uint8_t>& allowed_svcs) {
   for (size_t off = 0; off + 4U <= kac_len; off += 4U) {
     const uint32_t d = rd_u32_le(kac + off);
     if (d == 0xFFFFFFFFU) continue;
-    // Horizon KAC EnableInterrupts / SvcAccess: lowest 5 bits == 0b01111 (bit 4 clear, bits 3..0 set = 0x0F)
+    // Horizon KAC EnableInterrupts / SvcAccess: lowest 5 bits == 0b01111 (0x0F)
     if ((d & 0x1FU) == 0x0FU) {
       const uint32_t idx = (d >> 29) & 0x7U;
       const uint32_t mask = (d >> 5) & 0x00FFFFFFU;
@@ -61,8 +54,25 @@ bool va_to_flat_off(const NxModuleImage& mod, uint64_t va, size_t need, size_t& 
   return true;
 }
 
+std::optional<size_t> locate_mod0_offset(const NxModuleImage& mod) {
+  if (mod.flat.size() < 0x20U) return std::nullopt;
+  uint32_t moff = mod.mod0_off;
+  if (moff == 0 && static_cast<uint64_t>(mod.text.off) + 8ULL <= mod.flat.size()) {
+    moff = rd_u32_le(mod.flat.data() + mod.text.off + 4U);
+  }
+  const uint64_t rel_from_text = static_cast<uint64_t>(mod.text.off) + moff;
+  if (rel_from_text + 0x1CU <= mod.flat.size() &&
+      std::memcmp(mod.flat.data() + rel_from_text, "MOD0", 4) == 0) {
+    return static_cast<size_t>(rel_from_text);
+  }
+  if (mod.text.off != 0 && static_cast<uint64_t>(moff) + 0x1CU <= mod.flat.size() &&
+      std::memcmp(mod.flat.data() + moff, "MOD0", 4) == 0) {
+    return static_cast<size_t>(moff);
+  }
+  return std::nullopt;
+}
+
 bool detect_64bit_from_dynamic(const NxModuleImage& mod, size_t dyn_off) {
-  // Check first 64 entries for clear 64-bit vs 32-bit ELF Dynamic signatures.
   int votes64 = 0;
   int votes32 = 0;
 
@@ -72,7 +82,7 @@ bool detect_64bit_from_dynamic(const NxModuleImage& mod, size_t dyn_off) {
     const uint64_t val = rd_u64_le(mod.flat.data() + dyn_off + i * 16U + 8U);
     if (tag == 0) break;
     if ((tag >> 32) != 0) {
-      votes32 += 10; // High 32 bits of first 8B non-zero -> almost certainly 32-bit d_val!
+      votes32 += 10;
       break;
     }
     if (tag == 11 /* DT_SYMENT */) {
@@ -155,12 +165,14 @@ bool read_sleb128(const uint8_t* p, size_t len, size_t& pos, int64_t& out) {
   return false;
 }
 
-bool read_eh_pointer(const uint8_t* base, size_t len, size_t& pos, uint8_t enc, uint64_t base_va,
-                     uint64_t datarel_base, bool is_64bit, uint64_t& out_val) {
+bool read_eh_pointer(const NxModuleImage& mod, const uint8_t* base, size_t len, size_t& pos, uint8_t enc,
+                     uint64_t base_va, uint64_t datarel_base, bool is_64bit, uint64_t& out_val,
+                     bool rebase_absptr = true) {
   if (enc == 0xFFU /* DW_EH_PE_omit */) return false;
   const uint64_t cur_va = base_va + pos;
   const uint8_t fmt = enc & 0x0FU;
   const uint8_t app = enc & 0x70U;
+  const bool indirect = (enc & 0x80U) != 0U;
 
   int64_t s = 0;
   uint64_t u = 0;
@@ -222,19 +234,81 @@ bool read_eh_pointer(const uint8_t* base, size_t len, size_t& pos, uint8_t enc, 
   }
 
   const uint64_t val_u = is_signed ? static_cast<uint64_t>(s) : u;
+  uint64_t resolved = 0;
   switch (app) {
-    case 0x00: // DW_EH_PE_absptr
-      out_val = val_u;
-      return true;
+    case 0x00: // DW_EH_PE_absptr (rebase relative pointer values for PIE modules if not already rebased)
+      resolved = (rebase_absptr && val_u != 0 && val_u < mod.base_addr && val_u < mod.flat.size())
+                     ? (mod.base_addr + val_u)
+                     : val_u;
+      break;
     case 0x10: // DW_EH_PE_pcrel
-      out_val = cur_va + val_u;
-      return true;
+      resolved = cur_va + val_u;
+      break;
     case 0x30: // DW_EH_PE_datarel
-      out_val = datarel_base + val_u;
-      return true;
+      resolved = datarel_base + val_u;
+      break;
     default:
       return false;
   }
+
+  if (indirect) {
+    size_t ind_off = 0;
+    const size_t ptr_w = is_64bit ? 8U : 4U;
+    if (!va_to_flat_off(mod, resolved, ptr_w, ind_off)) return false;
+    resolved = is_64bit ? rd_u64_le(mod.flat.data() + ind_off) : rd_u32_le(mod.flat.data() + ind_off);
+  }
+  out_val = resolved;
+  return true;
+}
+
+bool is_nx_symbol_reloc(uint32_t rtype, bool is_64bit) {
+  if (is_64bit) {
+    return rtype == 257U /* R_AARCH64_ABS64 */ || rtype == 258U /* R_AARCH64_ABS32 */ ||
+           rtype == 260U /* R_AARCH64_PREL64 */ || rtype == 261U /* R_AARCH64_PREL32 */ ||
+           rtype == 1024U /* R_AARCH64_COPY */ || rtype == 1025U /* R_AARCH64_GLOB_DAT */ ||
+           rtype == 1026U /* R_AARCH64_JUMP_SLOT */;
+  }
+  return rtype == 2U /* R_ARM_ABS32 */ || rtype == 3U /* R_ARM_REL32 */ ||
+         rtype == 20U /* R_ARM_COPY */ || rtype == 21U /* R_ARM_GLOB_DAT */ ||
+         rtype == 22U /* R_ARM_JUMP_SLOT */ || rtype == 38U /* R_ARM_TARGET1 */ ||
+         rtype == 42U /* R_ARM_PREL31 */ || rtype == 55U /* R_ARM_ABS32_NOI */ ||
+         rtype == 56U /* R_ARM_REL32_NOI */;
+}
+
+bool is_nx_tls_reloc(uint32_t rtype, bool is_64bit) {
+  if (is_64bit) {
+    return rtype == 1028U /* TLS_DTPMOD64 */ || rtype == 1029U /* TLS_DTPREL64 */ ||
+           rtype == 1030U /* TLS_TPREL64 */ || rtype == 1031U /* TLSDESC */;
+  }
+  return rtype == 13U /* TLS_DESC */ || rtype == 17U /* TLS_DTPMOD32 */ ||
+         rtype == 18U /* TLS_DTPOFF32 */ || rtype == 19U /* TLS_TPOFF32 */;
+}
+
+int64_t decode_nx_reloc_addend(const NxModuleImage& mod, const NxReloc& r, bool is_64bit) {
+  if (r.has_explicit_addend) {
+    return is_64bit ? r.addend : static_cast<int64_t>(static_cast<int32_t>(r.addend));
+  }
+  if (r.offset > mod.flat.size()) return 0;
+  const size_t avail = mod.flat.size() - static_cast<size_t>(r.offset);
+  if (is_64bit) {
+    if ((r.type == 257U || r.type == 260U) && avail >= 8U) {
+      return rd_i64_le(mod.flat.data() + r.offset);
+    }
+    if ((r.type == 258U || r.type == 261U) && avail >= 4U) {
+      return rd_i32_le(mod.flat.data() + r.offset);
+    }
+    return 0;
+  }
+  if (avail >= 4U) {
+    if (r.type == 2U || r.type == 3U || r.type == 38U || r.type == 55U || r.type == 56U) {
+      return rd_i32_le(mod.flat.data() + r.offset);
+    }
+    if (r.type == 42U /* R_ARM_PREL31 */) {
+      const uint32_t raw = rd_u32_le(mod.flat.data() + r.offset);
+      return static_cast<int32_t>(raw << 1) >> 1;
+    }
+  }
+  return 0;
 }
 
 } // namespace
@@ -286,9 +360,6 @@ bool parse_nso0(const uint8_t* data, size_t len, NxModuleImage& out) {
 
   mod.hdr_api_info_off = rd_u32_le(data + 0x88);
   mod.hdr_api_info_size = rd_u32_le(data + 0x8C);
-  mod.hdr_dynstr_off = rd_u32_le(data + 0x90);
-  mod.hdr_dynstr_size = rd_u32_le(data + 0x94);
-  mod.hdr_dynsym_off = rd_u32_le(data + 0x98);
   mod.hdr_dynsym_size = rd_u32_le(data + 0x9C);
 
   if (mod_name_off > 0 && mod_name_sz > 0 && static_cast<uint64_t>(mod_name_off) + mod_name_sz <= len) {
@@ -331,7 +402,9 @@ bool parse_nso0(const uint8_t* data, size_t len, NxModuleImage& out) {
   mod.rodata = {ro_moff, ro_sz};
   mod.data = {da_moff, da_sz};
   mod.bss = {da_moff + da_sz, bss_sz};
-  if (mod.flat.size() >= 8U) mod.mod0_off = rd_u32_le(mod.flat.data() + 4U);
+  if (static_cast<uint64_t>(text_moff) + 8ULL <= mod.flat.size()) {
+    mod.mod0_off = rd_u32_le(mod.flat.data() + text_moff + 4U);
+  }
 
   parse_api_info(mod);
   out = std::move(mod);
@@ -344,29 +417,32 @@ bool parse_nro0(const uint8_t* data, size_t len, NxModuleImage& out) {
   const uint32_t nro_size = rd_u32_le(data + 0x18);
   if (nro_size < 0x80U || nro_size > len) return false;
 
-  NxModuleImage mod;
-  mod.kind = NxModuleKind::Nro;
-  mod.name = "nro";
-  mod.mod0_off = rd_u32_le(data + 0x04);
-  mod.flag_aligned_header = (rd_u32_le(data + 0x08) & 1U) != 0U;
-
   const uint32_t text_off = rd_u32_le(data + 0x20);
   const uint32_t text_sz = rd_u32_le(data + 0x24);
   const uint32_t ro_off = rd_u32_le(data + 0x28);
   const uint32_t ro_sz = rd_u32_le(data + 0x2C);
   const uint32_t da_off = rd_u32_le(data + 0x30);
   const uint32_t da_sz = rd_u32_le(data + 0x34);
-  const uint32_t bss_sz = rd_u32_le(data + 0x38); // Exact NRO0 bss_size offset!
+  const uint32_t bss_sz = rd_u32_le(data + 0x38);
+
+  if (static_cast<uint64_t>(text_off) + text_sz > nro_size ||
+      static_cast<uint64_t>(ro_off) + ro_sz > nro_size ||
+      static_cast<uint64_t>(da_off) + da_sz > nro_size) {
+    return false;
+  }
+
+  NxModuleImage mod;
+  mod.kind = NxModuleKind::Nro;
+  mod.name = "nro";
+  mod.mod0_off = rd_u32_le(data + 0x04);
+  mod.flag_aligned_header = (rd_u32_le(data + 0x08) & 1U) != 0U;
 
   std::memcpy(mod.build_id.data(), data + 0x40, 32U);
   mod.hdr_api_info_off = rd_u32_le(data + 0x68);
   mod.hdr_api_info_size = rd_u32_le(data + 0x6C);
-  mod.hdr_dynstr_off = rd_u32_le(data + 0x70);
-  mod.hdr_dynstr_size = rd_u32_le(data + 0x74);
-  mod.hdr_dynsym_off = rd_u32_le(data + 0x78);
   mod.hdr_dynsym_size = rd_u32_le(data + 0x7C);
 
-  // Trim any trailing ASET homebrew asset section at nro_size!
+  // Trim any trailing ASET homebrew asset section at nro_size.
   mod.flat.assign(data, data + nro_size);
   mod.text = {text_off, text_sz};
   mod.rodata = {ro_off, ro_sz};
@@ -441,7 +517,9 @@ bool parse_kip1(const uint8_t* data, size_t len, NxModuleImage& out) {
   mod.data = {secs[2].moff, static_cast<uint32_t>(bufs[2].size())};
   mod.bss = {secs[3].moff ? secs[3].moff : (secs[2].moff + static_cast<uint32_t>(bufs[2].size())),
              secs[3].dsz};
-  if (mod.flat.size() >= 8U) mod.mod0_off = rd_u32_le(mod.flat.data() + 4U);
+  if (static_cast<uint64_t>(secs[0].moff) + 8ULL <= mod.flat.size()) {
+    mod.mod0_off = rd_u32_le(mod.flat.data() + secs[0].moff + 4U);
+  }
 
   out = std::move(mod);
   return true;
@@ -470,7 +548,7 @@ bool parse_npdm(const uint8_t* data, size_t len, NxNpdmInfo& out) {
         const uint8_t ctrl = aci[sac_off + pos++];
         const size_t slen = static_cast<size_t>(ctrl & 0x07U) + 1U;
         if (pos + slen > sac_sz) break;
-        std::string sname(reinterpret_cast<const char*>(aci + sac_off + pos), slen);
+        std::string sname = read_cstr_bounded(aci + sac_off, sac_sz, pos, slen);
         pos += slen;
         if (!sname.empty()) info.sac_services.push_back(std::move(sname));
       }
@@ -548,20 +626,23 @@ bool parse_nxexe_v2(const uint8_t* data, size_t len, NxExeHeader& out) {
   return true;
 }
 
+bool probe_nx_module_is_64bit(const NxModuleImage& mod) {
+  if (mod.has_explicit_arch) return mod.is_64bit;
+  auto mod0_rel = locate_mod0_offset(mod);
+  if (!mod0_rel) return true;
+  const int32_t dyn_delta = rd_i32_le(mod.flat.data() + *mod0_rel + 0x04);
+  if (dyn_delta == 0) return true;
+  const int64_t dyn_off = static_cast<int64_t>(*mod0_rel) + static_cast<int64_t>(dyn_delta);
+  if (dyn_off < 0 || static_cast<uint64_t>(dyn_off) + 16ULL > mod.flat.size()) return true;
+  return detect_64bit_from_dynamic(mod, static_cast<size_t>(dyn_off));
+}
+
 void analyze_nx_module_elf(NxModuleImage& mod) {
-  if (mod.flat.size() < 0x20U) return;
+  auto mod0_rel_opt = locate_mod0_offset(mod);
+  if (!mod0_rel_opt) return;
+  const size_t mod0_rel = *mod0_rel_opt;
 
-  // Locate MOD0 header (offset stored at text_off + 4).
-  uint32_t moff = mod.mod0_off;
-  if (moff == 0 && static_cast<uint64_t>(mod.text.off) + 8ULL <= mod.flat.size()) {
-    moff = rd_u32_le(mod.flat.data() + mod.text.off + 4U);
-  }
-  const uint64_t mod0_rel = static_cast<uint64_t>(mod.text.off) + moff;
-  if (mod0_rel + 0x1CU > mod.flat.size() || std::memcmp(mod.flat.data() + mod0_rel, "MOD0", 4) != 0) {
-    return;
-  }
-
-  // Signed int32 offsets relative to mod0_va!
+  // Signed int32 offsets relative to mod0_va.
   const uint64_t mod0_va = mod.base_addr + mod0_rel;
   auto rel_va = [&](int32_t delta) -> uint64_t {
     if (delta == 0) return 0;
@@ -575,7 +656,6 @@ void analyze_nx_module_elf(NxModuleImage& mod) {
   m0.bss_end_va = rel_va(rd_i32_le(mod.flat.data() + mod0_rel + 0x0C));
   m0.eh_frame_hdr_start_va = rel_va(rd_i32_le(mod.flat.data() + mod0_rel + 0x10));
   m0.eh_frame_hdr_end_va = rel_va(rd_i32_le(mod.flat.data() + mod0_rel + 0x14));
-  m0.module_object_va = rel_va(rd_i32_le(mod.flat.data() + mod0_rel + 0x18));
 
   // Optional chained libnx LNY0/LNY1/LNY2 extensions right after MOD0 (+0x1C, +0x28, +0x34).
   for (size_t ext_off = 0x1CU; ext_off <= 0x34U && mod0_rel + ext_off + 12U <= mod.flat.size();
@@ -619,6 +699,7 @@ void analyze_nx_module_elf(NxModuleImage& mod) {
   dyn.relaent = is64 ? 24U : 12U;
   dyn.relent = is64 ? 16U : 8U;
   dyn.relrent = is64 ? 8U : 4U;
+  dyn.pltrel_type = is64 ? 7ULL : 17ULL;
 
   for (size_t pos = dyn_off; pos + ent_sz <= mod.flat.size(); pos += ent_sz) {
     const uint64_t tag = is64 ? rd_u64_le(mod.flat.data() + pos) : rd_u32_le(mod.flat.data() + pos);
@@ -718,7 +799,6 @@ void analyze_nx_module_elf(NxModuleImage& mod) {
     }
   }
 
-  // Helper to append RELA or REL tables.
   auto parse_rel_table = [&](uint64_t tbl_va, uint64_t tbl_sz, uint64_t stride, bool is_rela,
                              bool is_jmprel) {
     const uint64_t min_stride = is64 ? (is_rela ? 24ULL : 16ULL) : (is_rela ? 12ULL : 8ULL);
@@ -755,7 +835,7 @@ void analyze_nx_module_elf(NxModuleImage& mod) {
     parse_rel_table(dyn.jmprel_va, dyn.pltrelsz, jmp_is_rela ? dyn.relaent : dyn.relent, jmp_is_rela, true);
   }
 
-  // Parse DT_RELR (exact ELF RELR spec: unconditionally advance `where += (8*W - 1) * W` on every bitmap!).
+  // Parse DT_RELR (unconditionally advance `where += (8*W - 1) * W` on every bitmap).
   if (dyn.relr_va != 0 && dyn.relrsz != 0 && dyn.relrsz <= mod.flat.size()) {
     const size_t w = is64 ? 8U : 4U;
     size_t roff = 0;
@@ -785,37 +865,12 @@ void analyze_nx_module_elf(NxModuleImage& mod) {
   mod.dyn = std::move(dyn);
 }
 
-namespace {
-
-bool is_nx_symbol_reloc(uint32_t rtype, bool is_64bit) {
-  if (is_64bit) {
-    return rtype == 257U /* R_AARCH64_ABS64 */ || rtype == 1025U /* R_AARCH64_GLOB_DAT */ ||
-           rtype == 1026U /* R_AARCH64_JUMP_SLOT */ || rtype == 258U /* R_AARCH64_ABS32 */ ||
-           rtype == 260U /* R_AARCH64_PREL64 */ || rtype == 261U /* R_AARCH64_PREL32 */;
-  }
-  return rtype == 2U /* R_ARM_ABS32 */ || rtype == 3U /* R_ARM_REL32 */ ||
-         rtype == 21U /* R_ARM_GLOB_DAT */ || rtype == 22U /* R_ARM_JUMP_SLOT */;
-}
-
-int64_t decode_nx_reloc_addend(const NxModuleImage& mod, const NxReloc& r, bool is_64bit) {
-  if (is_64bit) {
-    return r.has_explicit_addend ? r.addend : 0;
-  }
-  if (r.type == 2U /* R_ARM_ABS32 */ || r.type == 3U /* R_ARM_REL32 */) {
-    return r.has_explicit_addend ? static_cast<int32_t>(r.addend)
-                                 : rd_i32_le(mod.flat.data() + r.offset);
-  }
-  return r.has_explicit_addend ? static_cast<int32_t>(r.addend) : 0;
-}
-
-} // namespace
-
 NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, uint64_t extern_base) {
   NxLinkResult res;
   const uint64_t w = is_64bit ? 8ULL : 4ULL;
   const uint64_t max_slot = is_64bit ? 0x10000ULL : 0x1000ULL;
   const uint64_t ext_va_limit = is_64bit ? (UINT64_MAX - 0x100000ULL) : 0xF0000000ULL;
-  ExternSlotAllocator ext_alloc(extern_base, w, ext_va_limit, max_slot);
+  res.extern_alloc = ExternSlotAllocator(extern_base, w, ext_va_limit, max_slot);
 
   // Build global Horizon rtld export lookup (load order: rtld -> main -> wkc* -> subsdk* -> sdk).
   // First STB_GLOBAL wins; first STB_WEAK serves as fallback if no STB_GLOBAL exists in any module.
@@ -828,7 +883,10 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
   for (const auto& mod : mods) {
     if (!mod.dyn) continue;
     for (const auto& sym : mod.dyn->symbols) {
-      if (sym.shndx == 0 || sym.name.empty()) continue;
+      if (sym.shndx == 0 || sym.shndx == 0xFFF1U /* SHN_ABS */ || sym.shndx == 0xFFF2U /* SHN_COMMON */ ||
+          sym.type == 6U /* STT_TLS */ || sym.name.empty()) {
+        continue;
+      }
       if (sym.bind != 1U /* STB_GLOBAL */ && sym.bind != 2U /* STB_WEAK */) continue;
       if (sym.visibility == 2U /* STV_HIDDEN */ || sym.visibility == 1U /* STV_INTERNAL */) continue;
       const uint64_t va = mod.base_addr + sym.value;
@@ -837,7 +895,7 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
       if (it == global_exports.end()) {
         global_exports[sym.name] = {va, weak};
       } else if (it->second.is_weak && !weak) {
-        it->second = {va, false}; // STB_GLOBAL overrides earlier STB_WEAK!
+        it->second = {va, false};
       }
     }
   }
@@ -849,17 +907,18 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
     const auto& syms = mod.dyn->symbols;
     for (const auto& r : mod.dyn->relocs) {
       if (!is_nx_symbol_reloc(r.type, is_64bit)) continue;
+      if (r.type == 1024U /* R_AARCH64_COPY */ || r.type == 20U /* R_ARM_COPY */) continue;
       if (r.offset > mod.flat.size() || mod.flat.size() - r.offset < 4U) continue;
       if (r.sym_idx >= syms.size()) continue;
       const auto& s = syms[r.sym_idx];
       if (s.shndx != 0 || s.name.empty() || global_exports.find(s.name) != global_exports.end()) {
         continue;
       }
-      ext_alloc.reserve(s.name, s.size, decode_nx_reloc_addend(mod, r, is_64bit));
+      res.extern_alloc.reserve(s.name, s.size, decode_nx_reloc_addend(mod, r, is_64bit));
     }
   }
 
-  // Pass 1: Per-module RELR and RELATIVE/IRELATIVE relocations.
+  // Pass 1: Per-module RELR, RELATIVE/IRELATIVE, and TLS slot recording.
   for (auto& mod : mods) {
     if (!mod.dyn) continue;
 
@@ -868,19 +927,26 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
         uint8_t* p = mod.flat.data() + rel_off;
         if (is_64bit) wr_u64_le(p, rd_u64_le(p) + mod.base_addr);
         else wr_u32_le(p, rd_u32_le(p) + static_cast<uint32_t>(mod.base_addr));
-        ++res.relocs_applied;
       }
     }
 
     for (const auto& r : mod.dyn->relocs) {
       if (r.offset > mod.flat.size() || mod.flat.size() - r.offset < 4U) continue;
+      const uint64_t place_va = mod.base_addr + r.offset;
+      if (is_nx_tls_reloc(r.type, is_64bit)) {
+        res.tls_slots.push_back(place_va);
+        continue;
+      }
       if (is_64bit) {
         if (r.type == 1027U /* R_AARCH64_RELATIVE */ || r.type == 1032U /* R_AARCH64_IRELATIVE */) {
           if (mod.flat.size() - r.offset < 8U) continue;
           const int64_t add = r.has_explicit_addend ? r.addend : rd_i64_le(mod.flat.data() + r.offset);
           const uint64_t val = mod.base_addr + static_cast<uint64_t>(add);
           wr_u64_le(mod.flat.data() + r.offset, val);
-          ++res.relocs_applied;
+          if (r.type == 1032U) {
+            res.got_slots[place_va] = {val, {}, false, true};
+            res.irelative_resolvers.push_back(val);
+          }
         }
       } else {
         if (r.type == 23U /* R_ARM_RELATIVE */ || r.type == 160U /* R_ARM_IRELATIVE */) {
@@ -888,41 +954,55 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
               r.has_explicit_addend ? static_cast<int32_t>(r.addend) : rd_i32_le(mod.flat.data() + r.offset);
           const uint32_t val = static_cast<uint32_t>(mod.base_addr + static_cast<uint64_t>(static_cast<int64_t>(add)));
           wr_u32_le(mod.flat.data() + r.offset, val);
-          ++res.relocs_applied;
+          if (r.type == 160U) {
+            res.got_slots[place_va] = {val, {}, false, true};
+            res.irelative_resolvers.push_back(val);
+          }
         }
       }
     }
   }
 
-  // Pass 2: Cross-module symbol-bearing relocations (respecting STV_PROTECTED / STV_HIDDEN / STV_INTERNAL / STB_LOCAL).
+  // Pass 2: Cross-module symbol-bearing relocations (respecting STV_PROTECTED/HIDDEN/INTERNAL & STB_LOCAL).
   for (auto& mod : mods) {
     if (!mod.dyn) continue;
     const auto& syms = mod.dyn->symbols;
 
     for (const auto& r : mod.dyn->relocs) {
       if (!is_nx_symbol_reloc(r.type, is_64bit)) continue;
+      if (r.offset > UINT64_MAX - mod.base_addr) continue;
+      const uint64_t place_va = mod.base_addr + r.offset;
+      // R_*_COPY targets `.dynbss` inside `.bss` (often beyond `mod.flat.size()`).
+      if (r.type == 1024U /* R_AARCH64_COPY */ || r.type == 20U /* R_ARM_COPY */) {
+        if (r.sym_idx < syms.size() && !syms[r.sym_idx].name.empty()) {
+          res.copy_imports[place_va] = syms[r.sym_idx].name;
+        }
+        continue;
+      }
       if (r.offset > mod.flat.size() || mod.flat.size() - r.offset < 4U) continue;
 
-      const uint64_t place_va = mod.base_addr + r.offset;
       uint64_t sym_va = 0;
       std::string sym_name;
+      bool resolved_external = false;
 
       if (r.sym_idx < syms.size()) {
         const auto& s = syms[r.sym_idx];
         sym_name = s.name;
+        const uint64_t local_va = (s.shndx == 0xFFF1U /* SHN_ABS */) ? s.value : (mod.base_addr + s.value);
         const bool force_local =
-            (s.shndx != 0) && (s.bind == 0U || s.visibility == 3U /* STV_PROTECTED */ ||
+            (s.shndx != 0) && (s.shndx == 0xFFF1U || s.bind == 0U || s.visibility == 3U /* STV_PROTECTED */ ||
                                s.visibility == 2U /* STV_HIDDEN */ ||
                                s.visibility == 1U /* STV_INTERNAL */ || s.name.empty());
         if (force_local) {
-          sym_va = mod.base_addr + s.value;
+          sym_va = local_va;
         } else if (!s.name.empty()) {
           if (auto git = global_exports.find(s.name); git != global_exports.end()) {
             sym_va = git->second.va;
           } else if (s.shndx != 0) {
-            sym_va = mod.base_addr + s.value;
+            sym_va = local_va;
           } else {
-            sym_va = ext_alloc.alloc(s.name);
+            sym_va = res.extern_alloc.alloc(s.name);
+            resolved_external = (sym_va != 0);
           }
         }
       }
@@ -940,47 +1020,47 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
             const uint64_t val = sym_va + add_u;
             wr_u64_le(dest, val);
             if (r.type == 1025U || r.type == 1026U || r.is_jmprel) {
-              res.got_targets[place_va] = val;
-              if (!sym_name.empty()) res.got_sym_names[place_va] = sym_name;
+              res.got_slots[place_va] = {val, sym_name, resolved_external, false};
             }
-            ++res.relocs_applied;
             break;
           }
           case 258U: // R_AARCH64_ABS32
             wr_u32_le(dest, static_cast<uint32_t>(sym_va + add_u));
-            ++res.relocs_applied;
             break;
           case 260U: // R_AARCH64_PREL64
             if (mod.flat.size() - r.offset >= 8U) {
               wr_u64_le(dest, sym_va + add_u - place_va);
-              ++res.relocs_applied;
             }
             break;
           case 261U: // R_AARCH64_PREL32
             wr_u32_le(dest, static_cast<uint32_t>(sym_va + add_u - place_va));
-            ++res.relocs_applied;
             break;
           default:
             break;
         }
       } else {
         switch (r.type) {
-          case 2U: // R_ARM_ABS32
+          case 2U:  // R_ARM_ABS32
+          case 38U: // R_ARM_TARGET1
+          case 55U: // R_ARM_ABS32_NOI
             wr_u32_le(dest, static_cast<uint32_t>(sym_va + add_u));
-            ++res.relocs_applied;
             break;
-          case 3U: // R_ARM_REL32
+          case 3U:  // R_ARM_REL32
+          case 56U: // R_ARM_REL32_NOI
             wr_u32_le(dest, static_cast<uint32_t>(sym_va + add_u - place_va));
-            ++res.relocs_applied;
             break;
+          case 42U: { // R_ARM_PREL31 (preserves top bit 31)
+            const uint32_t orig = rd_u32_le(dest);
+            const uint32_t delta = static_cast<uint32_t>(sym_va + add_u - place_va);
+            wr_u32_le(dest, (orig & 0x80000000U) | (delta & 0x7FFFFFFFU));
+            break;
+          }
           case 21U: // R_ARM_GLOB_DAT
           case 22U: // R_ARM_JUMP_SLOT
           {
             const uint32_t val = static_cast<uint32_t>(sym_va + add_u);
             wr_u32_le(dest, val);
-            res.got_targets[place_va] = val;
-            if (!sym_name.empty()) res.got_sym_names[place_va] = sym_name;
-            ++res.relocs_applied;
+            res.got_slots[place_va] = {val, sym_name, resolved_external, false};
             break;
           }
           default:
@@ -990,9 +1070,6 @@ NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, ui
     }
   }
 
-  res.extern_symbols = ext_alloc.addrs();
-  res.extern_slot_sizes = ext_alloc.sizes();
-  res.extern_end_va = ext_alloc.end_va();
   return res;
 }
 
@@ -1002,59 +1079,36 @@ std::vector<NxPltStub> scan_aarch64_plt_stubs(const NxModuleImage& mod) {
     return out;
   }
 
-  auto decode_adrp_x16 = [](uint32_t w, uint64_t pc, uint64_t& page_out) -> bool {
-    if ((w & 0x9F00001FU) != 0x90000010U) return false;
-    const uint32_t immlo = (w >> 29) & 0x3U;
-    const uint32_t immhi = (w >> 5) & 0x7FFFFU;
-    int64_t imm21 = static_cast<int64_t>((immhi << 2) | immlo);
-    if (imm21 & (1LL << 20)) imm21 |= -(1LL << 21); // exact 21-bit sign extension!
-    page_out = (pc & ~0xFFFULL) + (static_cast<uint64_t>(imm21) << 12);
-    return true;
-  };
+  const uint8_t* tp = mod.flat.data() + mod.text.off;
+  const size_t sz = mod.text.size;
+  for (size_t off = 0; off + 12U <= sz; ) {
+    const uint64_t va = mod.base_addr + mod.text.off + off;
+    if (auto dec = analysis::decode_aarch64_plt_stub_bytes(tp + off, sz - off, va)) {
+      out.push_back({va, dec->got_addr});
+      off += dec->stub_len;
+      continue;
+    }
+    off += 4U;
+  }
+  return out;
+}
 
-  auto decode_ldr_x17_x16 = [](uint32_t w, uint64_t& imm_out) -> bool {
-    if ((w & 0xFFC003FFU) != 0xF9400211U) return false; // exact mask 0xFFC003FF!
-    imm_out = static_cast<uint64_t>((w >> 10) & 0xFFFU) * 8ULL;
-    return true;
-  };
+std::vector<NxPltStub> scan_arm32_plt_stubs(const NxModuleImage& mod) {
+  std::vector<NxPltStub> out;
+  if (mod.text.size < 12U || static_cast<uint64_t>(mod.text.off) + mod.text.size > mod.flat.size()) {
+    return out;
+  }
 
   const uint8_t* tp = mod.flat.data() + mod.text.off;
   const size_t sz = mod.text.size;
-  for (size_t off = 8U; off + 4U <= sz; off += 4U) {
-    if (rd_u32_le(tp + off) != 0xD61F0220U /* br x17 */) continue;
-
-    // Form A: Classic 16B PLT `[bti c;] adrp x16; ldr x17, [x16, #imm]; add x16, x16, #imm; br x17`
-    if (off >= 12U) {
-      const uint32_t w_add = rd_u32_le(tp + off - 4U);
-      const uint32_t w_ldr = rd_u32_le(tp + off - 8U);
-      const uint32_t w_adrp = rd_u32_le(tp + off - 12U);
-      uint64_t page = 0, ldr_imm = 0;
-      const uint64_t adrp_va = mod.base_addr + mod.text.off + (off - 12U);
-      if ((w_add & 0xFFC003FFU) == 0x91000210U && decode_ldr_x17_x16(w_ldr, ldr_imm) &&
-          decode_adrp_x16(w_adrp, adrp_va, page)) {
-        uint64_t stub_va = adrp_va;
-        if (off >= 16U && (rd_u32_le(tp + off - 16U) == 0xD503245FU /* bti c */ ||
-                           rd_u32_le(tp + off - 16U) == 0xD50324DFU /* bti jc */)) {
-          stub_va -= 4ULL;
-        }
-        out.push_back({stub_va, page + ldr_imm});
-        continue;
-      }
+  for (size_t off = 0; off + 12U <= sz; ) {
+    const uint64_t va = mod.base_addr + mod.text.off + off;
+    if (auto dec = analysis::decode_arm32_plt_stub_bytes(tp + off, sz - off, va)) {
+      out.push_back({va, dec->got_addr});
+      off += dec->stub_len;
+      continue;
     }
-
-    // Form B: 12B `-z now` PLT `[bti c;] adrp x16; ldr x17, [x16, #imm]; br x17`
-    const uint32_t w_ldr = rd_u32_le(tp + off - 4U);
-    const uint32_t w_adrp = rd_u32_le(tp + off - 8U);
-    uint64_t page = 0, ldr_imm = 0;
-    const uint64_t adrp_va = mod.base_addr + mod.text.off + (off - 8U);
-    if (decode_ldr_x17_x16(w_ldr, ldr_imm) && decode_adrp_x16(w_adrp, adrp_va, page)) {
-      uint64_t stub_va = adrp_va;
-      if (off >= 12U && (rd_u32_le(tp + off - 12U) == 0xD503245FU ||
-                         rd_u32_le(tp + off - 12U) == 0xD50324DFU)) {
-        stub_va -= 4ULL;
-      }
-      out.push_back({stub_va, page + ldr_imm});
-    }
+    off += 4U;
   }
   return out;
 }
@@ -1081,9 +1135,8 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
       const uint8_t* ep = mod.flat.data() + off + i * 8U;
       const uint32_t raw_off = rd_u32_le(ep + 0);
       const uint32_t unwind = rd_u32_le(ep + 4);
-      // Skip final CANTUNWIND sentinel entry if at end of table.
       if (i + 1 == n && unwind == 1U) continue;
-      int32_t rel = static_cast<int32_t>(raw_off << 1) >> 1; // sign-extend 31-bit
+      const int32_t rel = static_cast<int32_t>(raw_off << 1) >> 1;
       const uint64_t entry_va = start_va + i * 8ULL;
       const uint64_t fn_va = entry_va + static_cast<uint64_t>(static_cast<int64_t>(rel));
       if ((fn_va & 1ULL) == 0ULL && fn_va >= text_lo && fn_va < text_hi) funcs.push_back(fn_va);
@@ -1091,7 +1144,7 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
     return funcs;
   }
 
-  // AArch64 DWARF `.eh_frame_hdr` v1!
+  // AArch64 DWARF `.eh_frame_hdr` v1
   const uint8_t* p = mod.flat.data() + off;
   if (span < 4U || p[0] != 1U) return funcs;
   const uint8_t eh_frame_ptr_enc = p[1];
@@ -1102,22 +1155,23 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
   uint64_t eh_frame_va = 0;
   uint64_t fde_count = 0;
   if (eh_frame_ptr_enc != 0xFFU) {
-    if (!read_eh_pointer(p, span, pos, eh_frame_ptr_enc, start_va, start_va, true, eh_frame_va)) {
+    if (!read_eh_pointer(mod, p, span, pos, eh_frame_ptr_enc, start_va, start_va, true, eh_frame_va)) {
       return funcs;
     }
   }
   if (fde_count_enc != 0xFFU) {
-    if (!read_eh_pointer(p, span, pos, fde_count_enc, start_va, start_va, true, fde_count)) {
+    // fde_count is an integer count, never a module-relative address.
+    if (!read_eh_pointer(mod, p, span, pos, fde_count_enc, start_va, start_va, true, fde_count, false)) {
       return funcs;
     }
   }
 
   if (table_enc != 0xFFU && fde_count > 0 && fde_count <= 2000000U) {
-    funcs.reserve(static_cast<size_t>(fde_count));
+    funcs.reserve(std::min<size_t>(static_cast<size_t>(fde_count), span / 2U));
     for (uint64_t i = 0; i < fde_count && pos < span; ++i) {
       uint64_t fn_va = 0, fde_va = 0;
-      if (!read_eh_pointer(p, span, pos, table_enc, start_va, start_va, true, fn_va)) break;
-      if (!read_eh_pointer(p, span, pos, table_enc, start_va, start_va, true, fde_va)) break;
+      if (!read_eh_pointer(mod, p, span, pos, table_enc, start_va, start_va, true, fn_va)) break;
+      if (!read_eh_pointer(mod, p, span, pos, table_enc, start_va, start_va, true, fde_va)) break;
       if ((fn_va & 3ULL) == 0ULL && fn_va >= text_lo && fn_va < text_hi) {
         funcs.push_back(fn_va);
       }
@@ -1125,7 +1179,7 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
     if (!funcs.empty()) return funcs;
   }
 
-  // Fallback: walk `.eh_frame` CIE/FDE records directly if search table was omitted!
+  // Fallback: walk `.eh_frame` CIE/FDE records directly if search table was omitted.
   size_t eh_off = 0;
   if (eh_frame_va != 0 && va_to_flat_off(mod, eh_frame_va, 8U, eh_off)) {
     const size_t eh_max = mod.flat.size() - eh_off;
@@ -1136,19 +1190,20 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
       uint64_t rec_len = rd_u32_le(ep + cur);
       size_t hdr_sz = 4U;
       if (rec_len == 0) break;
-      if (rec_len == 0xFFFFFFFFULL) {
+      const bool dwarf64 = (rec_len == 0xFFFFFFFFULL);
+      if (dwarf64) {
         if (cur + 12U > eh_max) break;
         rec_len = rd_u64_le(ep + cur + 4U);
         hdr_sz = 12U;
       }
-      if (rec_len < 4U || rec_len > eh_max - cur - hdr_sz) break;
+      const size_t id_sz = dwarf64 ? 8U : 4U;
+      if (rec_len < id_sz || rec_len > eh_max - cur - hdr_sz) break;
       const size_t body = cur + hdr_sz;
       const size_t rec_end = body + static_cast<size_t>(rec_len);
-      const uint32_t cie_id = rd_u32_le(ep + body);
-      if (cie_id == 0U) {
-        // CIE: parse augmentation string to extract 'R' FDE pointer encoding.
+      const uint64_t cie_id = dwarf64 ? rd_u64_le(ep + body) : static_cast<uint64_t>(rd_u32_le(ep + body));
+      if (cie_id == 0ULL) {
         uint8_t fde_enc = 0x00U;
-        size_t q = body + 4U;
+        size_t q = body + id_sz;
         if (q < rec_end) {
           const uint8_t ver = ep[q++];
           const size_t aug_start = q;
@@ -1158,8 +1213,8 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
           if (ver >= 4U && q + 2U <= rec_end) q += 2U;
           uint64_t dummy_u = 0;
           int64_t dummy_s = 0;
-          read_uleb128(ep, rec_end, q, dummy_u); // code_align
-          read_sleb128(ep, rec_end, q, dummy_s); // data_align
+          read_uleb128(ep, rec_end, q, dummy_u);
+          read_sleb128(ep, rec_end, q, dummy_s);
           if (ver == 1U) {
             if (q < rec_end) ++q;
           } else {
@@ -1177,18 +1232,18 @@ std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool i
               } else if (aug[ai] == 'P') {
                 const uint8_t penc = ep[q++];
                 uint64_t tmp = 0;
-                read_eh_pointer(ep, rec_end, q, penc, eh_frame_va, start_va, true, tmp);
+                read_eh_pointer(mod, ep, rec_end, q, penc, eh_frame_va, start_va, true, tmp);
               }
             }
           }
         }
         cie_fde_enc[cur] = fde_enc;
       } else if (body >= cie_id) {
-        const size_t cie_pos = body - cie_id;
+        const size_t cie_pos = static_cast<size_t>(body - cie_id);
         const uint8_t fde_enc = cie_fde_enc.count(cie_pos) ? cie_fde_enc[cie_pos] : 0x1BU;
-        size_t q = body + 4U;
+        size_t q = body + id_sz;
         uint64_t fn_va = 0;
-        if (read_eh_pointer(ep, rec_end, q, fde_enc, eh_frame_va, start_va, true, fn_va)) {
+        if (read_eh_pointer(mod, ep, rec_end, q, fde_enc, eh_frame_va, start_va, true, fn_va)) {
           if ((fn_va & 3ULL) == 0ULL && fn_va >= text_lo && fn_va < text_hi) {
             funcs.push_back(fn_va);
           }

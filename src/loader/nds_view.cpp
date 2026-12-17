@@ -6,6 +6,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,10 @@ bool is_arm9_dtcm_base(uint32_t vma) {
 
 class NdsView : public BinaryView {
  public:
-  NdsView(BinaryView* data, bool is_arm9)
+  NdsView(BinaryView* data, bool is_arm9, bool parse_only)
       : BinaryView(is_arm9 ? kNdsArm9ViewName : kNdsArm7ViewName, data->GetFile(), data),
-        m_is_arm9(is_arm9) {}
+        m_is_arm9(is_arm9),
+        m_parse_only(parse_only) {}
 
   bool Init() override {
     auto raw = GetParentView();
@@ -57,10 +59,14 @@ class NdsView : public BinaryView {
     SetDefaultArchitecture(arm_plat->GetArchitecture());
     SetDefaultPlatform(arm_plat);
 
-    const bool reopen = is_bndb_reopen(this);
     const NdsArmBinary& prog = m_is_arm9 ? hdr.arm9 : hdr.arm7;
     m_entry_point = prog.entry_address & ~1U;
     const bool entry_is_thumb = (prog.entry_address & 1U) != 0U;
+    SetOriginalImageBase(prog.ram_address);
+
+    if (m_parse_only) return true;
+
+    const bool reopen = is_bndb_reopen(this);
 
     // Read raw main binary (+ 12-byte Nitro footer on ARM9).
     DataBuffer prog_db = raw->ReadBuffer(prog.rom_offset, prog.size);
@@ -77,7 +83,7 @@ class NdsView : public BinaryView {
       footer_db = raw->ReadBuffer(static_cast<uint64_t>(prog.rom_offset) + prog.size, 12U);
     }
 
-    // 1. Locate BuildInfo & DSiBuildInfo BEFORE decompression (compressed_static_end lives in BuildInfo!).
+    // 1. Locate BuildInfo BEFORE decompression (compressed_static_end lives in BuildInfo).
     auto build_info = find_nds_build_info(hdr, m_is_arm9, prog_bytes.data(), prog_bytes.size(),
                                           static_cast<const uint8_t*>(footer_db.GetData()),
                                           footer_db.GetLength());
@@ -87,17 +93,18 @@ class NdsView : public BinaryView {
           decompress_nds_static_image(prog_bytes, prog.ram_address, build_info->compressed_static_end);
     }
 
-    // Re-check DSiBuildInfo on the decompressed main binary!
+    // Re-check DSiBuildInfo on the decompressed main binary.
     auto dsi_build_info = find_nds_dsi_build_info(hdr, m_is_arm9, prog_bytes.data(), prog_bytes.size());
 
-    // 2. Parse 12B / 16B autoloads AFTER BLZ-8 decompression!
+    // 2. Parse 12B / 16B autoloads AFTER BLZ-8 decompression.
+    const size_t pre_autoload_size = prog_bytes.size();
     std::vector<NdsAutoloadBlock> autoloads;
     if (build_info && build_info->autoload_list_end > build_info->autoload_list_start) {
       autoloads = extract_nds_autoloads(prog_bytes, prog.ram_address, build_info->autoload_list_start,
                                         build_info->autoload_list_end, build_info->autoload_start);
     }
+    const bool truncated_main = (prog_bytes.size() != pre_autoload_size);
 
-    // Track occupied RAM ranges so free Main RAM / WRAM / ITCM / DTCM segments never collide.
     std::vector<AddrRange> occupied;
     std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
     uint32_t dtcm_base = m_is_arm9 ? 0x027E0000U : 0U;
@@ -107,10 +114,26 @@ class NdsView : public BinaryView {
       if (len > 0) occupied.push_back({start, start + len});
     };
 
+    std::unordered_map<std::string, size_t> carved_sec_counts;
+    auto map_carved_zero = [&](uint64_t base, uint64_t size, uint32_t flags,
+                               const std::string& sec_base) {
+      const auto pieces = subtract_ranges(base, size, occupied);
+      size_t& idx = carved_sec_counts[sec_base];
+      for (const auto& piece : pieces) {
+        const uint64_t plen = piece.end - piece.start;
+        AddAutoSegment(piece.start, plen, 0, 0, flags);
+        AddAutoSection(unique_section_name(sec_base, idx++), piece.start, plen,
+                       ReadWriteDataSectionSemantics);
+        add_occupied(piece.start, plen);
+      }
+    };
+
+    BeginBulkAddSegments();
+
     // 3. Map main static binary (Main RAM or ARM7 WRAM).
     if (!prog_bytes.empty()) {
       const uint32_t seg_flags = SegmentReadable | SegmentWritable | SegmentExecutable;
-      if (decompressed_main || !autoloads.empty()) {
+      if (decompressed_main || truncated_main) {
         map_data_region(this, m_is_arm9 ? "nds.arm9.main" : "nds.arm7.main", prog.ram_address,
                         prog_bytes.data(), prog_bytes.size(), seg_flags);
       } else {
@@ -122,21 +145,15 @@ class NdsView : public BinaryView {
       code_ranges.emplace_back(prog.ram_address, prog.ram_address + prog_bytes.size());
     }
 
-    // Static BSS from BuildInfo (carved cleanly around mapped segments).
     if (build_info && build_info->static_bss_end > build_info->static_bss_start) {
-      const uint64_t bss_len = build_info->static_bss_end - build_info->static_bss_start;
-      for (const auto& piece : subtract_ranges(build_info->static_bss_start, bss_len, occupied)) {
-        const uint64_t plen = piece.end - piece.start;
-        AddAutoSegment(piece.start, plen, 0, 0, SegmentReadable | SegmentWritable);
-        AddAutoSection(".bss", piece.start, plen, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, plen);
-      }
+      map_carved_zero(build_info->static_bss_start, build_info->static_bss_end - build_info->static_bss_start,
+                      SegmentReadable | SegmentWritable, ".bss");
     }
 
     // 4. Map autoload blocks (ITCM, DTCM, Main RAM / ARM7 WRAM).
     for (const auto& al : autoloads) {
       const bool is_itcm = m_is_arm9 && (al.vma >= 0x01FF8000U && al.vma < 0x02000000U);
-      // NEVER treat 0x027E0000 as DTCM on ARM7 — on ARM7 it is executable Main RAM!
+      // Never treat 0x027E0000 as DTCM on ARM7 — on ARM7 it is executable Main RAM.
       const bool is_dtcm = m_is_arm9 && is_arm9_dtcm_base(al.vma);
       if (is_dtcm) dtcm_base = al.vma;
 
@@ -159,13 +176,8 @@ class NdsView : public BinaryView {
         if (!is_dtcm) code_ranges.emplace_back(al.vma, al.vma + al.data.size());
       }
       if (al.bss_size > 0) {
-        const uint64_t bss_va = static_cast<uint64_t>(al.vma) + al.data.size();
-        for (const auto& piece : subtract_ranges(bss_va, al.bss_size, occupied)) {
-          const uint64_t plen = piece.end - piece.start;
-          AddAutoSegment(piece.start, plen, 0, 0, SegmentReadable | SegmentWritable);
-          AddAutoSection(sec_name + ".bss", piece.start, plen, ReadWriteDataSectionSemantics);
-          add_occupied(piece.start, plen);
-        }
+        map_carved_zero(static_cast<uint64_t>(al.vma) + al.data.size(), al.bss_size,
+                        SegmentReadable | SegmentWritable, sec_name + ".bss");
       }
       if (al.ctor_table_va != 0) autoload_ctor_tables.push_back(al.ctor_table_va);
     }
@@ -178,15 +190,20 @@ class NdsView : public BinaryView {
         DataBuffer ext_db = raw->ReadBuffer(ext.rom_offset, ext.size);
         std::vector<uint8_t> ext_bytes(static_cast<const uint8_t*>(ext_db.GetData()),
                                        static_cast<const uint8_t*>(ext_db.GetData()) + ext_db.GetLength());
-        if (looks_like_modcrypt_ciphertext(hdr, m_is_arm9, ext_bytes.data(), ext_bytes.size())) {
+
+        // Attempt BLZ-8 decompression BEFORE the Modcrypt ciphertext heuristic so valid
+        // compressed plaintext isn't mistaken for AES-CTR ciphertext.
+        bool decompressed_ext = false;
+        if (dsi_build_info && dsi_build_info->compressed_static_end != 0) {
+          decompressed_ext = decompress_nds_static_image(ext_bytes, ext.ram_address,
+                                                         dsi_build_info->compressed_static_end);
+        }
+        if (!decompressed_ext &&
+            looks_like_modcrypt_ciphertext(hdr, m_is_arm9, ext_bytes.data(), ext_bytes.size())) {
           modcrypt_skipped = true;
           LogWarn("NDS %s loader: DSi extended binary at 0x%08X appears Modcrypt-encrypted; skipping.",
                   m_is_arm9 ? "ARM9" : "ARM7", ext.ram_address);
         } else {
-          if (dsi_build_info && dsi_build_info->compressed_static_end != 0) {
-            decompress_nds_static_image(ext_bytes, ext.ram_address,
-                                        dsi_build_info->compressed_static_end);
-          }
           std::vector<NdsAutoloadBlock> ltd_blocks;
           if (dsi_build_info &&
               dsi_build_info->ltd_autoload_list_end > dsi_build_info->ltd_autoload_list_start) {
@@ -214,13 +231,8 @@ class NdsView : public BinaryView {
               code_ranges.emplace_back(lb.vma, lb.vma + lb.data.size());
             }
             if (lb.bss_size > 0) {
-              for (const auto& piece : subtract_ranges(lb.vma + lb.data.size(), lb.bss_size, occupied)) {
-                AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                               SegmentReadable | SegmentWritable);
-                AddAutoSection(".ltdautoload_" + std::to_string(lb.index) + ".bss", piece.start,
-                               piece.end - piece.start, ReadWriteDataSectionSemantics);
-                add_occupied(piece.start, piece.end - piece.start);
-              }
+              map_carved_zero(lb.vma + lb.data.size(), lb.bss_size, SegmentReadable | SegmentWritable,
+                              ".ltdautoload_" + std::to_string(lb.index) + ".bss");
             }
             if (lb.ctor_table_va != 0) autoload_ctor_tables.push_back(lb.ctor_table_va);
           }
@@ -228,7 +240,7 @@ class NdsView : public BinaryView {
       }
     }
 
-    // 6. Overlays (FAT[entry.file_id], BLZ-8 bit 24, persisted `nds.overlays`, slot placeholders).
+    // 6. Overlays (FAT[entry.file_id], BLZ-8 bit 24, persisted GetLoadSettings, slot placeholders).
     std::vector<NdsOverlayEntry> all_overlays;
     const uint32_t ovl_off = m_is_arm9 ? hdr.arm9_ovl_offset : hdr.arm7_ovl_offset;
     const uint32_t ovl_sz = m_is_arm9 ? hdr.arm9_ovl_size : hdr.arm7_ovl_size;
@@ -244,29 +256,15 @@ class NdsView : public BinaryView {
 
     std::vector<uint32_t> selected_ovl_ids;
     if (!all_overlays.empty()) {
-      bool loaded_from_md = false;
-      if (reopen) {
-        if (auto md = QueryMetadata("nds.overlays"); md && md->IsArray()) {
-          for (const auto& item : md->GetArray()) {
-            if (!item) continue;
-            if (item->IsUnsignedInteger()) {
-              selected_ovl_ids.push_back(static_cast<uint32_t>(item->GetUnsignedInteger()));
-            } else if (item->IsSignedInteger() && item->GetSignedInteger() >= 0) {
-              selected_ovl_ids.push_back(static_cast<uint32_t>(item->GetSignedInteger()));
-            }
-          }
-          loaded_from_md = true;
+      // Always read persisted load settings (BN persists GetLoadSettings across .bndb reopen,
+      // whereas QueryMetadata is not populated yet during Init()).
+      std::string spec = "auto";
+      if (auto settings = GetLoadSettings(GetTypeName())) {
+        if (settings->Contains("loader.nds.overlay")) {
+          spec = settings->Get<std::string>("loader.nds.overlay", this);
         }
       }
-      if (!loaded_from_md) {
-        std::string spec = "auto";
-        if (auto settings = GetLoadSettings(GetTypeName())) {
-          if (settings->Contains("loader.nds.overlay")) {
-            spec = settings->Get<std::string>("loader.nds.overlay", this);
-          }
-        }
-        selected_ovl_ids = select_nds_overlays(all_overlays, spec);
-      }
+      selected_ovl_ids = select_nds_overlays(all_overlays, spec);
     }
 
     std::set<uint32_t> selected_set(selected_ovl_ids.begin(), selected_ovl_ids.end());
@@ -316,20 +314,16 @@ class NdsView : public BinaryView {
         code_ranges.emplace_back(o.ram_address, static_cast<uint64_t>(o.ram_address) + map_len);
       }
       if (o.bss_size > 0) {
-        const uint64_t bss_base = static_cast<uint64_t>(o.ram_address) + o.ram_size;
-        for (const auto& piece : subtract_ranges(bss_base, o.bss_size, occupied)) {
-          AddAutoSegment(piece.start, piece.end - piece.start, 0, 0, SegmentReadable | SegmentWritable);
-          AddAutoSection(".ovl_" + std::to_string(o.overlay_id) + ".bss", piece.start,
-                         piece.end - piece.start, ReadWriteDataSectionSemantics);
-          add_occupied(piece.start, piece.end - piece.start);
-        }
+        map_carved_zero(static_cast<uint64_t>(o.ram_address) + o.ram_size, o.bss_size,
+                        SegmentReadable | SegmentWritable,
+                        ".ovl_" + std::to_string(o.overlay_id) + ".bss");
       }
       if (blz_ok && o.sinit_end > o.sinit_start) {
         overlay_sinits.push_back({o.overlay_id, o.sinit_start, o.sinit_end});
       }
     }
 
-    // Zero-backed placeholders for unloaded overlay RAM slots (e.g. `loader.nds.overlay = "none"`).
+    // Zero-backed placeholders for unloaded overlay RAM slots.
     std::map<uint32_t, uint64_t> unloaded_slots;
     for (const auto& o : all_overlays) {
       if (selected_set.count(o.overlay_id)) continue;
@@ -337,7 +331,8 @@ class NdsView : public BinaryView {
       max_sz = std::max(max_sz, o.total_mem_size());
     }
     for (const auto& [slot_va, slot_sz] : unloaded_slots) {
-      for (const auto& piece : subtract_ranges(slot_va, slot_sz, occupied)) {
+      const auto pieces = subtract_ranges(slot_va, slot_sz, occupied);
+      for (const auto& piece : pieces) {
         const uint64_t plen = piece.end - piece.start;
         AddAutoSegment(piece.start, plen, 0, 0, SegmentReadable | SegmentWritable);
         AddAutoSection(".ovl.unloaded_" + hex_u32(static_cast<uint32_t>(piece.start)), piece.start,
@@ -346,31 +341,18 @@ class NdsView : public BinaryView {
       }
     }
 
-    // 7. Hardware memory map (carved cleanly around mapped binaries/autoloads/overlays).
-    // ITCM (ARM9 only: 32 KiB at 0x01FF8000..0x01FFFFFF)
+    // 7. Hardware memory map (carved cleanly with unique section names around mapped segments).
     if (m_is_arm9) {
-      for (const auto& piece : subtract_ranges(0x01FF8000ULL, 0x8000ULL, occupied)) {
-        AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                       SegmentReadable | SegmentWritable | SegmentExecutable);
-        AddAutoSection(".itcm.free", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, piece.end - piece.start);
-      }
+      map_carved_zero(0x01FF8000ULL, 0x8000ULL, SegmentReadable | SegmentWritable | SegmentExecutable,
+                      ".itcm.free");
     }
-
-    // DTCM (ARM9 only: 16 KiB at dtcm_base, default 0x027E0000)
     if (m_is_arm9 && dtcm_base != 0) {
-      for (const auto& piece : subtract_ranges(dtcm_base, 0x4000ULL, occupied)) {
-        AddAutoSegment(piece.start, piece.end - piece.start, 0, 0, SegmentReadable | SegmentWritable);
-        AddAutoSection(".dtcm.free", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, piece.end - piece.start);
-      }
+      map_carved_zero(dtcm_base, 0x4000ULL, SegmentReadable | SegmentWritable, ".dtcm.free");
     }
 
-    // ROM Header copy in System RAM (`0x027FFE00` on NTR, `0x02FFFE00` on DSi — plus both on hybrid!)
     auto map_sysram_header = [&](uint64_t sys_base, const char* name_sfx) {
       const uint64_t hdr_va = sys_base + 0xE00ULL;
       const size_t copy_len = std::min<size_t>(hdr_buf.GetLength(), 0x200U);
-      // Map only if free
       const auto free_hdr = subtract_ranges(hdr_va, copy_len, occupied);
       if (free_hdr.size() == 1 && free_hdr[0].start == hdr_va && free_hdr[0].end == hdr_va + copy_len) {
         map_data_region(this, std::string("nds.sysram.hdr") + name_sfx, hdr_va,
@@ -384,63 +366,32 @@ class NdsView : public BinaryView {
     if (hdr.is_dsi) {
       map_sysram_header(0x02FFF000ULL, ".dsi");
       if ((hdr.unit_code & 0x01U) == 0U) {
-        map_sysram_header(0x027FF000ULL, ".ntr"); // Hybrid NTR+TWL cartridge
+        map_sysram_header(0x027FF000ULL, ".ntr");
       }
     } else {
       map_sysram_header(0x027FF000ULL, "");
     }
 
-    // Main RAM (4 MiB on NTR: 0x02000000..0x023FFFFF + 0x027FF000 SysRAM; 16 MiB on DSi: 0x02000000..0x02FFFFFF)
+    // Main RAM (4 MiB on NTR; 16 MiB on DSi, with unique section names across carved pieces).
     const uint64_t main_ram_size = hdr.is_dsi ? 0x01000000ULL : 0x00400000ULL;
-    for (const auto& piece : subtract_ranges(0x02000000ULL, main_ram_size, occupied)) {
-      AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                     SegmentReadable | SegmentWritable | SegmentExecutable);
-      AddAutoSection(".ram", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-      add_occupied(piece.start, piece.end - piece.start);
-    }
+    map_carved_zero(0x02000000ULL, main_ram_size, SegmentReadable | SegmentWritable | SegmentExecutable, ".ram");
     if (!hdr.is_dsi) {
-      // NTR SysRAM window at 0x027FF000..0x027FFFFF (shared IPC/header area)
-      for (const auto& piece : subtract_ranges(0x027FF000ULL, 0x1000ULL, occupied)) {
-        AddAutoSegment(piece.start, piece.end - piece.start, 0, 0, SegmentReadable | SegmentWritable);
-        AddAutoSection(".sysram", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, piece.end - piece.start);
-      }
+      map_carved_zero(0x027FF000ULL, 0x1000ULL, SegmentReadable | SegmentWritable, ".sysram");
     }
 
-    // DSi NWRAM-A / B / C windows (priority Bank A > B > C > legacy WRAM)
     if (hdr.is_dsi) {
       for (const auto& nw : compute_dsi_nwram_windows(hdr, m_is_arm9)) {
-        for (const auto& piece : subtract_ranges(nw.start, nw.size, occupied)) {
-          AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                         SegmentReadable | SegmentWritable | SegmentExecutable);
-          AddAutoSection(std::string(".nwram_") + nw.bank, piece.start, piece.end - piece.start,
-                         ReadWriteDataSectionSemantics);
-          add_occupied(piece.start, piece.end - piece.start);
-        }
+        map_carved_zero(nw.start, nw.size, SegmentReadable | SegmentWritable | SegmentExecutable,
+                        std::string(".nwram_") + nw.bank);
       }
     }
 
-    // Legacy Shared WRAM (32 KiB at 0x03000000 on ARM9; 64 KiB ARM7 WRAM at 0x03800000 + 32 KiB Shared at 0x037F8000 on ARM7)
     if (m_is_arm9) {
-      for (const auto& piece : subtract_ranges(0x03000000ULL, 0x8000ULL, occupied)) {
-        AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                       SegmentReadable | SegmentWritable | SegmentExecutable);
-        AddAutoSection(".wram", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, piece.end - piece.start);
-      }
+      map_carved_zero(0x03000000ULL, 0x8000ULL, SegmentReadable | SegmentWritable | SegmentExecutable, ".wram");
     } else {
-      for (const auto& piece : subtract_ranges(0x037F8000ULL, 0x8000ULL, occupied)) {
-        AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                       SegmentReadable | SegmentWritable | SegmentExecutable);
-        AddAutoSection(".wram.shared", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, piece.end - piece.start);
-      }
-      for (const auto& piece : subtract_ranges(0x03800000ULL, 0x10000ULL, occupied)) {
-        AddAutoSegment(piece.start, piece.end - piece.start, 0, 0,
-                       SegmentReadable | SegmentWritable | SegmentExecutable);
-        AddAutoSection(".wram", piece.start, piece.end - piece.start, ReadWriteDataSectionSemantics);
-        add_occupied(piece.start, piece.end - piece.start);
-      }
+      map_carved_zero(0x037F8000ULL, 0x8000ULL, SegmentReadable | SegmentWritable | SegmentExecutable,
+                      ".wram.shared");
+      map_carved_zero(0x03800000ULL, 0x10000ULL, SegmentReadable | SegmentWritable | SegmentExecutable, ".wram");
     }
 
     // Hardware MMIO segments
@@ -463,13 +414,14 @@ class NdsView : public BinaryView {
       AddAutoSegment(0x07000000ULL, 0x800ULL, 0, 0, SegmentReadable | SegmentWritable);
       AddAutoSection(".oam", 0x07000000ULL, 0x800ULL, ReadWriteDataSectionSemantics);
     }
+    EndBulkAddSegments();
 
     // 8. One-time metadata, symbols, DataVars, entry points, and constructor seeding (guarded on reopen).
     if (!reopen) {
+      BulkSymbolModification bulk_syms(this);
       armgame::platform::define_nds_types(this);
       define_mmio_regs(this, armgame::data::nds_mmio_regs(m_is_arm9, hdr.is_dsi));
 
-      // Hardware IRQ vector + check-bits symbols in DTCM (ARM9) or WRAM (ARM7).
       auto fn_ptr_t = Type::PointerType(4, Type::FunctionType(Type::VoidType(), nullptr, {}));
       auto irq_mask_t = GetTypeByName(QualifiedName("NdsIrqMask"));
       if (!irq_mask_t) irq_mask_t = Type::IntegerType(4, false);
@@ -485,7 +437,6 @@ class NdsView : public BinaryView {
         DefineDataVariable(irq_vec_va, fn_ptr_t);
       }
 
-      // Type ROM header copy in SysRAM & BuildInfo / DsiBuildInfo structs.
       if (auto hdr_t = GetTypeByName(QualifiedName("NdsRomHeader"))) {
         const uint64_t sys_hdr_va = hdr.is_dsi ? 0x02FFFE00ULL : 0x027FFE00ULL;
         if (IsValidOffset(sys_hdr_va)) {
@@ -507,7 +458,6 @@ class NdsView : public BinaryView {
         }
       }
 
-      // Seed entry point (respecting Thumb bit 0).
       auto entry_plat = entry_is_thumb ? thumb_plat : arm_plat;
       AddEntryPointForAnalysis(entry_plat, m_entry_point);
       DefineAutoSymbol(new Symbol(FunctionSymbol, m_is_arm9 ? "_start_arm9" : "_start_arm7", m_entry_point));
@@ -521,15 +471,12 @@ class NdsView : public BinaryView {
         AddFunctionForAnalysis(is_t ? thumb_plat : arm_plat, va);
       };
 
-      // Walk 16-byte autoload `ctor_start` as NULL-terminated pointer tables!
       for (uint32_t tbl_va : autoload_ctor_tables) {
         if (!IsValidOffset(tbl_va)) continue;
         size_t count = 0;
         for (; count < 256U; ++count) {
-          uint8_t b[4]{};
-          if (Read(b, tbl_va + count * 4ULL, 4) != 4) break;
-          const uint32_t p = rd_u32_le(b);
-          if (p == 0U) break;
+          uint32_t p = 0;
+          if (!read_view_u32(this, tbl_va + count * 4ULL, p) || p == 0U) break;
           seed_ctor_ptr(p);
         }
         if (count > 0) {
@@ -537,7 +484,6 @@ class NdsView : public BinaryView {
         }
       }
 
-      // Seed overlay `.sinit` tables & static constructors!
       for (const auto& os : overlay_sinits) {
         if (os.sinit_end <= os.sinit_start || ((os.sinit_end - os.sinit_start) & 3U) != 0U) continue;
         const size_t count = std::min<size_t>((os.sinit_end - os.sinit_start) / 4U, 1024U);
@@ -546,9 +492,9 @@ class NdsView : public BinaryView {
                                       os.sinit_start));
           DefineDataVariable(os.sinit_start, Type::ArrayType(fn_ptr_t, count));
           for (size_t i = 0; i < count; ++i) {
-            uint8_t b[4]{};
-            if (Read(b, os.sinit_start + i * 4ULL, 4) != 4) break;
-            seed_ctor_ptr(rd_u32_le(b));
+            uint32_t p = 0;
+            if (!read_view_u32(this, os.sinit_start + i * 4ULL, p)) break;
+            seed_ctor_ptr(p);
           }
         }
       }
@@ -563,7 +509,6 @@ class NdsView : public BinaryView {
                           "DSi extended binary skipped (Modcrypt-encrypted)");
       }
 
-      // Entry summary comment & persistent metadata.
       std::ostringstream oss;
       oss << (hdr.is_dsi ? "NDS/DSi " : "NDS ") << (m_is_arm9 ? "ARM9" : "ARM7");
       if (!hdr.title.empty()) oss << " | Title: " << hdr.title;
@@ -589,7 +534,7 @@ class NdsView : public BinaryView {
       for (uint32_t id : selected_ovl_ids) ovl_md.push_back(new Metadata(static_cast<uint64_t>(id)));
       StoreMetadata("nds.overlays", new Metadata(ovl_md), MetadataStorePersistent);
 
-      store_armgame_context(this, "nds", "soft", code_ranges, {irq_vec_va});
+      store_armgame_context(this, "nds", code_ranges, {irq_vec_va});
     }
 
     armgame::analysis::ensure_edit_notification(this);
@@ -603,6 +548,7 @@ class NdsView : public BinaryView {
 
  private:
   bool m_is_arm9 = true;
+  bool m_parse_only = false;
   uint64_t m_entry_point = 0;
 };
 
@@ -613,8 +559,8 @@ class NdsViewType : public BinaryViewType {
                        is_arm9 ? "Nintendo DS ARM9" : "Nintendo DS ARM7"),
         m_is_arm9(is_arm9) {}
 
-  Ref<BinaryView> Create(BinaryView* data) override { return new NdsView(data, m_is_arm9); }
-  Ref<BinaryView> Parse(BinaryView* data) override { return new NdsView(data, m_is_arm9); }
+  Ref<BinaryView> Create(BinaryView* data) override { return new NdsView(data, m_is_arm9, false); }
+  Ref<BinaryView> Parse(BinaryView* data) override { return new NdsView(data, m_is_arm9, true); }
 
   bool IsTypeValidForData(BinaryView* data) override {
     if (!data || data->GetLength() < 0x160U) return false;
@@ -650,7 +596,6 @@ class NdsViewType : public BinaryViewType {
       }
     }
 
-    // Escape quotes/backslashes for valid JSON setting schema.
     std::string escaped;
     escaped.reserve(catalog.size());
     for (char c : catalog) {

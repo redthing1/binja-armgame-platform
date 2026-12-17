@@ -7,17 +7,6 @@
 
 namespace armgame::loader {
 
-namespace {
-
-std::string read_cstr_bounded(const uint8_t* base, size_t total_len, uint32_t off, size_t max_len = 512) {
-  if (!base || off >= total_len) return {};
-  const size_t avail = std::min<size_t>(total_len - off, max_len);
-  const char* p = reinterpret_cast<const char*>(base + off);
-  return std::string(p, strnlen(p, avail));
-}
-
-} // namespace
-
 bool is_cxiexe_v2_magic(const uint8_t* data, size_t len) {
   if (!data || len < kCxiExeHeaderSize) return false;
   return std::memcmp(data, "CXIEXE\0\0", 8) == 0 && rd_u32_le(data + 8) == kCxiExeVersion;
@@ -159,7 +148,7 @@ bool parse_cro0(const uint8_t* data, size_t len, CroImage& out) {
   const uint32_t mod_name_off = rd_u32_le(data + 0xC0);
   const uint32_t mod_name_sz = rd_u32_le(data + 0xC4);
   if (mod_name_off > 0 && mod_name_off < len) {
-    img.module_name = read_cstr_bounded(data, len, mod_name_off, std::max<size_t>(mod_name_sz, 1));
+    img.module_name = read_cstr_bounded(data, len, mod_name_off, mod_name_sz ? mod_name_sz : 256U);
   } else {
     const uint32_t name_off = rd_u32_le(data + 0x84);
     if (name_off > 0 && name_off < len) img.module_name = read_cstr_bounded(data, len, name_off, 256);
@@ -393,7 +382,8 @@ uint32_t cro_batch_max_pos_addend(const uint8_t* cro_raw, size_t cro_len, uint32
     const bool is_end = cro_raw[pos + 5] != 0;
     const int32_t addend = rd_i32_le(cro_raw + pos + 8);
     if (addend > 0 && (rtype == 2U /* R_ARM_ABS32 */ || rtype == 3U /* R_ARM_REL32 */ ||
-                       rtype == 38U /* R_ARM_TARGET1 */ || rtype == 42U /* R_ARM_PREL31 */)) {
+                       rtype == 38U /* R_ARM_TARGET1 */ || rtype == 42U /* R_ARM_PREL31 */ ||
+                       rtype == 55U /* R_ARM_ABS32_NOI */ || rtype == 56U /* R_ARM_REL32_NOI */)) {
       const uint32_t capped = std::min<uint32_t>(static_cast<uint32_t>(addend), 0x0FFCU);
       if (capped > max_add) max_add = capped;
     }

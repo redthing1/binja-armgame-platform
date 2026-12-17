@@ -88,6 +88,19 @@ void define_nx_common_ipc_types(BinaryView* view) {
   domOut.AddMemberAtOffset(Type::ArrayType(u32, 3), "padding", 0x04);
   domOut.SetWidth(0x10);
   define_if_missing(view, "nx.NxCmifDomainOutHeader", "NxCmifDomainOutHeader", Type::StructureType(domOut.Finalize()));
+
+  auto u64 = Type::IntegerType(8, false);
+  StructureBuilder memInfo;
+  memInfo.AddMemberAtOffset(u64, "addr", 0x00);
+  memInfo.AddMemberAtOffset(u64, "size", 0x08);
+  memInfo.AddMemberAtOffset(u32, "type", 0x10);
+  memInfo.AddMemberAtOffset(u32, "attr", 0x14);
+  memInfo.AddMemberAtOffset(u32, "perm", 0x18);
+  memInfo.AddMemberAtOffset(u32, "device_ref_count", 0x1C);
+  memInfo.AddMemberAtOffset(u32, "ipc_ref_count", 0x20);
+  memInfo.AddMemberAtOffset(u32, "padding", 0x24);
+  memInfo.SetWidth(0x28);
+  define_if_missing(view, "nx.NxMemoryInfo", "NxMemoryInfo", Type::StructureType(memInfo.Finalize()));
 }
 
 } // namespace
@@ -291,8 +304,6 @@ void define_nx64_types(BinaryView* view) {
 
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
-  auto u32 = Type::IntegerType(4, false);
-  auto u64 = Type::IntegerType(8, false);
   auto i64 = Type::IntegerType(8, true);
   auto ptr = Type::PointerType(8, Type::VoidType());
 
@@ -313,18 +324,6 @@ void define_nx64_types(BinaryView* view) {
   tlr.AddMemberAtOffset(ptr, "thread_ptr", 0x1F8);
   tlr.SetWidth(0x200);
   define_if_missing(view, "nx.NxThreadLocalRegion", "NxThreadLocalRegion", Type::StructureType(tlr.Finalize()));
-
-  StructureBuilder memInfo;
-  memInfo.AddMemberAtOffset(u64, "addr", 0x00);
-  memInfo.AddMemberAtOffset(u64, "size", 0x08);
-  memInfo.AddMemberAtOffset(u32, "type", 0x10);
-  memInfo.AddMemberAtOffset(u32, "attr", 0x14);
-  memInfo.AddMemberAtOffset(u32, "perm", 0x18);
-  memInfo.AddMemberAtOffset(u32, "device_ref_count", 0x1C);
-  memInfo.AddMemberAtOffset(u32, "ipc_ref_count", 0x20);
-  memInfo.AddMemberAtOffset(u32, "padding", 0x24);
-  memInfo.SetWidth(0x28);
-  define_if_missing(view, "nx.NxMemoryInfo", "NxMemoryInfo", Type::StructureType(memInfo.Finalize()));
 }
 
 void define_nx32_types(BinaryView* view) {
@@ -334,8 +333,6 @@ void define_nx32_types(BinaryView* view) {
 
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
-  auto u32 = Type::IntegerType(4, false);
-  auto u64 = Type::IntegerType(8, false);
   auto ptr = Type::PointerType(4, Type::VoidType());
 
   define_nx_common_ipc_types(view);
@@ -351,18 +348,6 @@ void define_nx32_types(BinaryView* view) {
   tlr.AddMemberAtOffset(ptr, "thread_ptr", 0x1FC);
   tlr.SetWidth(0x200);
   define_if_missing(view, "nx.NxThreadLocalRegion32", "NxThreadLocalRegion32", Type::StructureType(tlr.Finalize()));
-
-  StructureBuilder memInfo;
-  memInfo.AddMemberAtOffset(u64, "addr", 0x00);
-  memInfo.AddMemberAtOffset(u64, "size", 0x08);
-  memInfo.AddMemberAtOffset(u32, "type", 0x10);
-  memInfo.AddMemberAtOffset(u32, "attr", 0x14);
-  memInfo.AddMemberAtOffset(u32, "perm", 0x18);
-  memInfo.AddMemberAtOffset(u32, "device_ref_count", 0x1C);
-  memInfo.AddMemberAtOffset(u32, "ipc_ref_count", 0x20);
-  memInfo.AddMemberAtOffset(u32, "padding", 0x24);
-  memInfo.SetWidth(0x28);
-  define_if_missing(view, "nx.NxMemoryInfo", "NxMemoryInfo", Type::StructureType(memInfo.Finalize()));
 }
 
 void define_platform_types_for_view(BinaryView* view) {

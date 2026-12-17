@@ -22,19 +22,8 @@ namespace {
 
 constexpr uint64_t kMaxDiscoverRounds = 3;
 
-bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
-  uint8_t b[4]{};
-  if (view->Read(b, addr, 4) != 4) return false;
-  out = rd_u32_le(b);
-  return true;
-}
-
-bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) {
-  uint8_t b[2]{};
-  if (view->Read(b, addr, 2) != 2) return false;
-  out = rd_u16_le(b);
-  return true;
-}
+inline bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) { return read_view_u32(view, addr, out); }
+inline bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) { return read_view_u16(view, addr, out); }
 
 std::optional<uint64_t> eval_const(const MediumLevelILInstruction& expr) {
   if (expr.operation == MLIL_CONST || expr.operation == MLIL_CONST_PTR) {

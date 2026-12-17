@@ -39,7 +39,6 @@ struct SwitchHelperInfo {
 struct LoaderContext {
   uint64_t version = 1;
   std::string console;
-  std::string abi_float;
   std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
   std::vector<uint64_t> irq_vectors;
   std::vector<SwitchHelperInfo> switch_helpers;
@@ -68,9 +67,26 @@ std::optional<LoaderContext> load_loader_context(BinaryNinja::BinaryView* view);
 
 // Reads valid current-generation detected helpers merged with loader known_helpers.
 std::vector<SwitchHelperInfo> load_switch_helpers(BinaryNinja::BinaryView* view);
-std::optional<SwitchHelperInfo> find_switch_helper(BinaryNinja::BinaryView* view, uint64_t addr);
 void store_switch_helpers(BinaryNinja::BinaryView* view, uint64_t generation,
                           const std::vector<SwitchHelperInfo>& helpers);
+
+// Fast per-function lookup of block architecture (handles mixed ARM/Thumb functions).
+class FunctionArchLookup {
+ public:
+  explicit FunctionArchLookup(BinaryNinja::Function* fn);
+  BinaryNinja::Architecture* at(uint64_t addr) const;
+
+ private:
+  struct Range {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    BinaryNinja::Ref<BinaryNinja::Architecture> arch;
+  };
+  BinaryNinja::Ref<BinaryNinja::Architecture> m_default;
+  std::vector<Range> m_ranges;
+};
+
+BinaryNinja::Architecture* arch_for_function_address(BinaryNinja::Function* fn, uint64_t addr);
 
 // Idempotently attaches byte-edit invalidation notification to an armgame view.
 void ensure_edit_notification(BinaryNinja::BinaryView* view);

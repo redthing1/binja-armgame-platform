@@ -5,6 +5,8 @@
 #include <map>
 #include <set>
 
+#include "analysis/switch_helpers.hpp"
+
 namespace armgame::analysis {
 
 using namespace BinaryNinja;
@@ -46,10 +48,17 @@ class EditInvalidationNotification : public BinaryDataNotification {
 
  private:
   static void handle_edit(BinaryView* view, uint64_t offset, size_t len) {
-    if (!view || !is_armgame_platform(view->GetDefaultPlatform())) return;
+    if (!view) return;
+    auto default_plat = view->GetDefaultPlatform();
+    if (!is_armgame_platform(default_plat)) return;
 
     const auto prev_helpers = load_switch_helpers(view);
     bump_context_generation(view);
+    // Re-detect switch helpers for the new generation so a byte edit does not wipe
+    // auto-detected helpers across the view before affected functions reanalyze.
+    if (!is_nx_platform(default_plat)) {
+      detect_and_store_switch_helpers(view);
+    }
 
     std::set<Ref<Function>> affected;
     // Include up to 24 bytes preceding the edit so literal-pool edits inside veneers/stubs
@@ -198,9 +207,6 @@ std::optional<LoaderContext> load_loader_context(BinaryView* view) {
   if (auto it = root.find("console"); it != root.end() && it->second && it->second->IsString()) {
     ctx.console = it->second->GetString();
   }
-  if (auto it = root.find("abi_float"); it != root.end() && it->second && it->second->IsString()) {
-    ctx.abi_float = it->second->GetString();
-  }
   if (auto it = root.find("code_ranges"); it != root.end() && it->second && it->second->IsArray()) {
     for (const auto& entry : it->second->GetArray()) {
       if (!entry || !entry->IsArray()) continue;
@@ -284,14 +290,6 @@ std::vector<SwitchHelperInfo> load_switch_helpers(BinaryView* view) {
   return out;
 }
 
-std::optional<SwitchHelperInfo> find_switch_helper(BinaryView* view, uint64_t addr) {
-  const uint64_t aligned = addr & ~1ULL;
-  for (const auto& h : load_switch_helpers(view)) {
-    if (h.address == aligned) return h;
-  }
-  return std::nullopt;
-}
-
 void store_switch_helpers(BinaryView* view, uint64_t generation,
                           const std::vector<SwitchHelperInfo>& helpers) {
   if (!view) return;
@@ -309,6 +307,42 @@ void store_switch_helpers(BinaryView* view, uint64_t generation,
   root["generation"] = new Metadata(generation);
   root["entries"] = new Metadata(arr);
   view->StoreMetadata(kSwitchHelpersKey, new Metadata(root), MetadataStorePersistent);
+}
+
+FunctionArchLookup::FunctionArchLookup(Function* fn) {
+  if (!fn) return;
+  m_default = fn->GetArchitecture();
+  const auto bbs = fn->GetBasicBlocks();
+  m_ranges.reserve(bbs.size());
+  for (const auto& bb : bbs) {
+    if (bb && bb->GetArchitecture()) {
+      m_ranges.push_back({bb->GetStart(), bb->GetEnd(), bb->GetArchitecture()});
+    }
+  }
+  std::sort(m_ranges.begin(), m_ranges.end(),
+            [](const Range& a, const Range& b) { return a.start < b.start; });
+}
+
+Architecture* FunctionArchLookup::at(uint64_t addr) const {
+  if (!m_ranges.empty()) {
+    auto it = std::upper_bound(m_ranges.begin(), m_ranges.end(), addr,
+                               [](uint64_t a, const Range& r) { return a < r.start; });
+    if (it != m_ranges.begin()) {
+      --it;
+      if (addr >= it->start && addr < it->end) return it->arch.GetPtr();
+    }
+  }
+  return m_default.GetPtr();
+}
+
+Architecture* arch_for_function_address(Function* fn, uint64_t addr) {
+  if (!fn) return nullptr;
+  for (const auto& bb : fn->GetBasicBlocks()) {
+    if (bb && addr >= bb->GetStart() && addr < bb->GetEnd() && bb->GetArchitecture()) {
+      return bb->GetArchitecture().GetPtr();
+    }
+  }
+  return fn->GetArchitecture().GetPtr();
 }
 
 void ensure_edit_notification(BinaryView* view) {

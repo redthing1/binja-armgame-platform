@@ -56,8 +56,9 @@ bool is_valid_vfpv2_encoding(uint32_t w) {
   if (top3 == 7U && ((w >> 24) & 1U) == 0U && ((w >> 4) & 1U) == 1U) {
     const uint32_t opc1 = (w >> 21) & 7U;
     if (!is_double) {
-      if (opc1 == 0U) return true; // VMOV sN <-> rT
+      if (opc1 == 0U) return ((w >> 5) & 3U) == 0U && (w & 0xFU) == 0U; // VMOV sN <-> rT
       if (opc1 == 7U) {
+        if (((w >> 5) & 7U) != 0U || (w & 0xFU) != 0U) return false;
         const uint32_t sreg = (w >> 16) & 0xFU;
         return sreg == 0U || sreg == 1U || sreg == 6U || sreg == 7U || sreg == 8U || sreg == 9U || sreg == 10U;
       }
@@ -218,9 +219,9 @@ bool is_valid_arm32_encoding(IsaProfile profile, uint32_t w) {
       const uint32_t op = (w >> 21) & 3U;
       if (op == 0U || op == 2U) return false; // MOVW / MOVT are ARMv6T2/v7
       if (op == 1U && ((w >> 16) & 0xFU) == 0U) {
-        // ARMv6K hints: NOP(0), YIELD(1), WFE(2), WFI(3), SEV(4); reject on v4T/v5TE and reject DBG
+        // ARMv6K hints: NOP(0), YIELD(1), WFE(2), WFI(3), SEV(4); bits[15:12]==0xF, bits[11:8]==0
         if (profile != IsaProfile::Armv6KVfpv2) return false;
-        return (w & 0xFFU) <= 4U;
+        return ((w >> 12) & 0xFU) == 0xFU && (w & 0x0FFFU) <= 4U;
       }
       return true; // MSR immediate
     }

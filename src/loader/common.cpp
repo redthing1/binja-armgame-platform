@@ -14,6 +14,24 @@ namespace armgame::loader {
 
 using namespace BinaryNinja;
 
+namespace {
+
+Ref<Type> make_extern_padding_struct(uint64_t slot_size, size_t ptr_size) {
+  // Non-array StructureType of exact `slot_size` width: satisfies Binary Ninja's Itanium RTTI
+  // analyzer (which rejects ArrayType on `_ZTV` externs) while preserving exact multi-slot
+  // spacing so `_ZTV... + 2*W` never collides with adjacent externs.
+  StructureBuilder sb;
+  const size_t nslots = static_cast<size_t>(slot_size / ptr_size);
+  auto pvoid = Type::PointerType(ptr_size, Type::VoidType());
+  for (size_t i = 0; i < nslots; ++i) {
+    sb.AddMemberAtOffset(pvoid, "slot_" + std::to_string(i), i * ptr_size);
+  }
+  sb.SetWidth(static_cast<uint64_t>(slot_size));
+  return Type::StructureType(sb.Finalize());
+}
+
+} // namespace
+
 std::vector<AddrRange> subtract_ranges(uint64_t base, uint64_t size,
                                        const std::vector<AddrRange>& occupied) {
   if (size == 0) return {};
@@ -35,12 +53,8 @@ std::vector<AddrRange> subtract_ranges(uint64_t base, uint64_t size,
   return out;
 }
 
-BinaryView* root_view(BinaryView* view) {
-  BinaryView* cur = view;
-  while (cur && cur->GetParentView()) {
-    cur = cur->GetParentView();
-  }
-  return cur;
+std::string unique_section_name(const std::string& base, size_t index) {
+  return (index == 0) ? base : (base + "." + std::to_string(index));
 }
 
 bool is_bndb_reopen(BinaryView* view) {
@@ -90,53 +104,73 @@ void define_mmio_regs(BinaryView* view, const std::vector<armgame::data::MmioReg
   }
 }
 
-Ref<Type> define_maybe_demangled(BinaryView* view, BNSymbolType sym_type, const std::string& raw_name,
-                                 uint64_t addr, Platform* target_plat, bool create_function) {
-  if (!view || raw_name.empty()) return nullptr;
+DemangleSettings DemangleSettings::for_view(BinaryView* view) {
+  DemangleSettings out;
+  if (auto settings = Settings::Instance()) {
+    out.simplify_templates = settings->Get<bool>("analysis.types.templateSimplifier", view);
+    out.extract_mangled_types = settings->Get<bool>("analysis.extractTypesFromMangledNames", view);
+  }
+  return out;
+}
+
+DemangledSymbol define_maybe_demangled(BinaryView* view, BNSymbolType sym_type, const std::string& raw_name,
+                                       uint64_t addr, Platform* target_plat, bool create_function,
+                                       BNSymbolBinding binding, const DemangleSettings* cached_settings) {
+  DemangledSymbol out;
+  if (!view || raw_name.empty()) return out;
   Platform* plat = target_plat ? target_plat : view->GetDefaultPlatform().GetPtr();
+  const DemangleSettings dcfg = cached_settings ? *cached_settings : DemangleSettings::for_view(view);
 
   std::string short_name = raw_name;
   std::string full_name = raw_name;
-  Ref<Type> dem_type;
 
-  if (plat && raw_name.size() >= 2 && raw_name[0] == '_' && raw_name[1] == 'Z') {
-    if (auto res = DemangleGNU3(plat, raw_name, true)) {
+  if (plat) {
+    DemanglerConfig cfg(plat, view, dcfg.simplify_templates);
+    if (auto res = Demangler::DemangleAny(raw_name, cfg)) {
       if (res->name.size() > 0) {
-        full_name = res->name.GetString();
-        short_name = res->name.back();
-        if (res->type && res->type->GetClass() == FunctionTypeClass) {
-          const std::string before = res->type->GetStringBeforeName();
-          full_name = (before.empty() ? full_name : (before + " " + full_name)) +
-                      res->type->GetStringAfterName();
+        short_name = res->name.GetString();
+        full_name = short_name;
+        if (res->type) {
+          full_name += res->type->GetStringAfterName();
         }
       }
-      dem_type = res->type;
+      if (dcfg.extract_mangled_types && res->type && !plat->GetFunctionByName(raw_name)) {
+        out.type = res->type;
+      }
     }
   }
 
-  view->DefineAutoSymbol(new Symbol(sym_type, short_name, full_name, raw_name, addr));
+  out.symbol = new Symbol(sym_type, short_name, full_name, raw_name, addr, binding);
+  view->DefineAutoSymbol(out.symbol);
 
   if ((create_function || sym_type == FunctionSymbol) && plat && view->IsOffsetExecutable(addr)) {
     auto fn = view->GetAnalysisFunction(plat, addr);
     if (!fn && create_function) {
       fn = view->AddFunctionForAnalysis(plat, addr);
     }
-    if (fn && dem_type && dem_type->GetClass() == FunctionTypeClass && !fn->HasUserType()) {
-      fn->SetAutoType(dem_type);
+    if (fn && out.type && out.type->GetClass() == FunctionTypeClass && !fn->HasUserType()) {
+      fn->SetAutoType(out.type);
     }
   }
-  return dem_type;
+  return out;
 }
 
 void define_extern_symbol(BinaryView* view, const std::string& raw_name, uint64_t addr,
-                          uint64_t slot_size, size_t ptr_size, Platform* target_plat) {
+                          uint64_t slot_size, size_t ptr_size, Platform* target_plat, bool reopen,
+                          const DemangleSettings* cached_settings) {
   if (!view || raw_name.empty()) return;
-  Ref<Type> dem_type = define_maybe_demangled(view, ExternalSymbol, raw_name, addr, target_plat, false);
-  if (dem_type && dem_type->GetClass() == FunctionTypeClass) {
-    view->DefineDataVariable(addr, dem_type);
-  } else if (ptr_size > 0 && slot_size > ptr_size) {
-    view->DefineDataVariable(
-        addr, Type::ArrayType(Type::PointerType(ptr_size, Type::VoidType()), slot_size / ptr_size));
+  DemangledSymbol dem = define_maybe_demangled(view, ExternalSymbol, raw_name, addr, target_plat, false,
+                                               NoBinding, cached_settings);
+  if (reopen) return;
+
+  if (ptr_size > 0 && slot_size > ptr_size) {
+    view->DefineDataVariable(addr, make_extern_padding_struct(slot_size, ptr_size));
+  } else if (dem.type) {
+    view->DefineDataVariable(addr, dem.type);
+  } else {
+    // Match BN Core FinalizeNewSegments: untyped single-slot externs get VoidType
+    // (required by BN's RTTI pass for `__cxa_pure_virtual` and plain C externs).
+    view->DefineDataVariable(addr, Type::VoidType());
   }
 }
 
@@ -169,15 +203,14 @@ void ExternSlotAllocator::reserve(const std::string& name, uint64_t st_size, int
 }
 
 uint64_t ExternSlotAllocator::alloc(const std::string& name) {
+  if (name.empty()) return 0;
   if (auto it = m_addrs.find(name); it != m_addrs.end()) return it->second;
   uint64_t slot = m_ptr_size;
   if (auto sit = m_needed.find(name); sit != m_needed.end() && sit->second > slot) {
     slot = sit->second;
   }
-  if (m_next >= m_limit || slot > m_limit - m_next) {
-    slot = m_ptr_size;
-    if (m_next >= m_limit || slot > m_limit - m_next) return 0;
-  }
+  // Never silently truncate a multi-slot allocation below its reserved width.
+  if (m_next >= m_limit || slot > m_limit - m_next) return 0;
   const uint64_t va = m_next;
   m_next += slot;
   m_addrs[name] = va;
@@ -194,25 +227,25 @@ void ExternSlotAllocator::map_section(BinaryView* view) const {
   view->AddAutoSection(".extern", m_base, ext_len, ExternalSectionSemantics);
 }
 
-void ExternSlotAllocator::define_symbols(BinaryView* view, Platform* target_plat) const {
-  if (!view) return;
+void ExternSlotAllocator::define_symbols(BinaryView* view, Platform* target_plat, bool reopen) const {
+  if (!view || m_addrs.empty()) return;
+  const DemangleSettings dcfg = DemangleSettings::for_view(view);
+  BulkSymbolModification bulk(view);
   for (const auto& [ename, eva] : m_addrs) {
     const auto sit = m_sizes.find(ename);
     const uint64_t slot_sz = (sit != m_sizes.end()) ? sit->second : m_ptr_size;
-    define_extern_symbol(view, ename, eva, slot_sz, static_cast<size_t>(m_ptr_size), target_plat);
+    define_extern_symbol(view, ename, eva, slot_sz, static_cast<size_t>(m_ptr_size), target_plat, reopen,
+                         &dcfg);
   }
 }
 
-void store_armgame_context(BinaryView* view, const std::string& console, const std::string& abi_float,
+void store_armgame_context(BinaryView* view, const std::string& console,
                            const std::vector<std::pair<uint64_t, uint64_t>>& code_ranges,
                            const std::vector<uint64_t>& irq_vectors) {
   if (!view) return;
   std::map<std::string, Ref<Metadata>> root;
   root["version"] = new Metadata(static_cast<uint64_t>(1));
   root["console"] = new Metadata(console);
-  if (!abi_float.empty()) {
-    root["abi_float"] = new Metadata(abi_float);
-  }
   std::vector<Ref<Metadata>> ranges_arr;
   ranges_arr.reserve(code_ranges.size());
   for (const auto& [lo, hi] : code_ranges) {

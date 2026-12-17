@@ -25,16 +25,168 @@ uint32_t decode_arm_imm12(uint32_t imm12) {
   return (val >> rot) | (val << (32U - rot));
 }
 
-bool has_existing_branches(Function* fn, Architecture* arch, uint64_t addr,
-                           const std::set<uint64_t>& desired) {
-  const auto existing = fn->GetIndirectBranchesAt(arch, addr);
-  if (existing.empty()) return false;
-  std::set<uint64_t> cur;
-  for (const auto& ib : existing) {
-    if (!ib.autoDefined) return true; // Always respect user indirect branches.
-    cur.insert(ib.destAddr);
+bool arm_modifies_flags(uint32_t w) {
+  const uint32_t cond = w >> 28;
+  if (cond == 0xFU) {
+    // Unconditional BLX imm clobbers flags/caller-saved regs.
+    return (w & 0x0E000000U) == 0x0A000000U;
   }
-  return cur == desired;
+  const uint32_t op_class = (w >> 25) & 7U;
+  if (op_class == 0U) {
+    const uint32_t bit7 = (w >> 7) & 1U;
+    const uint32_t bit4 = (w >> 4) & 1U;
+    if (bit7 == 1U && bit4 == 1U) {
+      const uint32_t op2 = (w >> 5) & 3U;
+      if (op2 == 0U) {
+        // Multiplies set flags when S=bit20; LDREX/STREX (bits[24:23]==3) do not.
+        return (((w >> 23) & 3U) != 3U) && (((w >> 20) & 1U) != 0U);
+      }
+      // Extra load/store (LDRH/STRH/LDRSB/LDRSH/LDRD/STRD): bit 20 is L, not S.
+      return false;
+    }
+    if (((w >> 23) & 3U) == 2U && ((w >> 20) & 1U) == 0U) {
+      if ((w & 0x0FFFFFF0U) == 0x012FFF30U) return true; // BLX reg
+      // MSR cpsr_f (op=1, op2=0, mask bit 3 = bit 19)
+      if (((w >> 21) & 3U) == 1U && ((w >> 4) & 0xFU) == 0U && ((w >> 19) & 1U) != 0U) return true;
+      return false;
+    }
+    return ((w >> 20) & 1U) != 0U;
+  }
+  if (op_class == 1U) {
+    if (((w >> 23) & 3U) == 2U && ((w >> 20) & 1U) == 0U) {
+      // MSR cpsr_f, #imm
+      return ((w >> 21) & 3U) == 1U && ((w >> 19) & 1U) != 0U;
+    }
+    return ((w >> 20) & 1U) != 0U;
+  }
+  if (op_class == 5U) return ((w >> 24) & 1U) != 0U; // BL
+  if (op_class == 7U) {
+    // SVC or MRC with Rt==15 (including VMRS APSR_nzcv, FPSCR) overwrites NZCV flags.
+    return ((w >> 24) & 1U) != 0U ||
+           (((w >> 20) & 1U) != 0U && ((w >> 4) & 1U) != 0U && ((w >> 12) & 0xFU) == 15U);
+  }
+  return false;
+}
+
+bool arm_writes_reg(uint32_t w, uint32_t reg) {
+  const uint32_t cond = w >> 28;
+  const uint32_t rd = (w >> 12) & 0xFU;
+  const uint32_t rn = (w >> 16) & 0xFU;
+  if (cond == 0xFU) {
+    if ((w & 0x0E000000U) == 0x0A000000U) return reg <= 3U || reg == 12U || reg == 14U; // BLX imm
+    if ((w & 0x0FF00000U) == 0x0C500000U) return rd == reg || rn == reg;                // MRRC2
+    if (((w >> 25) & 7U) == 6U && ((w >> 21) & 1U) != 0U) return rn == reg;             // LDC2/STC2 writeback
+    return false;
+  }
+  const uint32_t op_class = (w >> 25) & 7U;
+  if (op_class == 0U) {
+    const uint32_t bit7 = (w >> 7) & 1U;
+    const uint32_t bit4 = (w >> 4) & 1U;
+    if (bit7 == 1U && bit4 == 1U) {
+      const uint32_t op2 = (w >> 5) & 3U;
+      if (op2 == 0U) {
+        const uint32_t op = (w >> 20) & 0x1FU;
+        if (op == 0x1BU) return rd == reg || (rd + 1U) == reg;                // LDREXD Rt, Rt2
+        if ((op & 0x18U) == 0x18U || (op & 0x18U) == 0x10U) return rd == reg; // LDREX/STREX*, SWP/SWPB
+        // MUL/MLA/MLS write Rn; UMAAL (op==4) and *MULL/*MLAL (bit3==1) write both Rn and Rd.
+        return rn == reg || ((op == 4U || (op & 0x08U) != 0U) && rd == reg);
+      }
+      // Extra load/store: LDRH/LDRSB/LDRSH (L=1), LDRD (L=0, op2=2) + writeback (P=0 || W=1)
+      const bool L = ((w >> 20) & 1U) != 0U;
+      const bool P = ((w >> 24) & 1U) != 0U;
+      const bool W = ((w >> 21) & 1U) != 0U;
+      if (L && rd == reg) return true;
+      if (!L && op2 == 2U && (rd == reg || (rd + 1U) == reg)) return true; // LDRD
+      if ((!P || W) && rn == reg) return true;
+      return false;
+    }
+    if (((w >> 23) & 3U) == 2U && ((w >> 20) & 1U) == 0U) {
+      const uint32_t op2 = (w >> 4) & 0xFU;
+      const uint32_t op = (w >> 21) & 3U;
+      if (op2 == 3U) return reg <= 3U || reg == 12U || reg == 14U; // BLX reg
+      if ((op2 == 0U && (op == 0U || op == 2U)) || (op2 == 1U && op == 3U) || op2 == 5U) {
+        return rd == reg; // MRS, CLZ, QADD/QSUB/QDADD/QDSUB
+      }
+      if (bit7 == 1U && bit4 == 0U) {
+        // Halfword DSP multiplies write Rn (and Rd for SMLALxy when op==2)
+        return rn == reg || (op == 2U && rd == reg);
+      }
+      return false;
+    }
+    const uint32_t opc = (w >> 21) & 0xFU;
+    if (opc >= 8U && opc <= 11U) return false; // TST/TEQ/CMP/CMN
+    return rd == reg;
+  }
+  if (op_class == 1U) {
+    if (((w >> 23) & 3U) == 2U && ((w >> 20) & 1U) == 0U) {
+      const uint32_t op = (w >> 21) & 3U;
+      return (op == 0U || op == 2U) && rd == reg; // MOVW / MOVT
+    }
+    const uint32_t opc = (w >> 21) & 0xFU;
+    if (opc >= 8U && opc <= 11U) return false; // TST/TEQ/CMP/CMN
+    return rd == reg;
+  }
+  if (op_class == 2U || (op_class == 3U && ((w >> 4) & 1U) == 0U)) {
+    const bool L = ((w >> 20) & 1U) != 0U;
+    const bool P = ((w >> 24) & 1U) != 0U;
+    const bool W = ((w >> 21) & 1U) != 0U;
+    if (L && rd == reg) return true;
+    if ((!P || W) && rn == reg) return true;
+    return false;
+  }
+  if (op_class == 3U && ((w >> 4) & 1U) == 1U) {
+    return rd == reg || rn == reg; // Media instructions write Rd (or Rn for SDIV/UDIV/SMMUL)
+  }
+  if (op_class == 4U) {
+    const bool L = ((w >> 20) & 1U) != 0U;
+    const bool W = ((w >> 21) & 1U) != 0U;
+    if (L && (w & (1U << reg)) != 0U) return true;
+    if (W && rn == reg) return true;
+    return false;
+  }
+  if (op_class == 5U) return ((w >> 24) & 1U) != 0U && (reg <= 3U || reg == 12U || reg == 14U); // BL
+  if (op_class == 6U) {
+    if ((w & 0x0FF00000U) == 0x0C500000U) return rd == reg || rn == reg; // MRRC / 64-bit VMOV Rt,Rt2,dM
+    if (((w >> 21) & 1U) != 0U) return rn == reg;                        // VLDM/VSTM/VPUSH/VPOP/LDC/STC writeback
+    return false;
+  }
+  if (op_class == 7U) {
+    if (((w >> 24) & 1U) != 0U) return reg <= 3U || reg == 12U || reg == 14U; // SVC
+    if (((w >> 4) & 1U) != 0U && ((w >> 20) & 1U) != 0U) return rd == reg;    // MRC
+  }
+  return false;
+}
+
+bool thumb16_writes_low_reg(uint16_t hw, uint32_t reg) {
+  if (reg > 7U) return false;
+  if ((hw & 0xE000U) == 0x0000U) return (hw & 7U) == reg; // LSL/LSR/ASR/ADD/SUB 3-op
+  if ((hw & 0xF800U) == 0x2000U || (hw & 0xF000U) == 0x3000U) return ((hw >> 8) & 7U) == reg; // MOV/ADD/SUB imm8
+  if ((hw & 0xFC00U) == 0x4000U) {
+    const uint32_t op = (hw >> 6) & 0xFU;
+    if (op == 8U || op == 10U || op == 11U) return false; // TST/CMP/CMN
+    return (hw & 7U) == reg;
+  }
+  if ((hw & 0xFF00U) == 0x4400U || (hw & 0xFF00U) == 0x4600U) {
+    return ((hw & 0x0080U) == 0U) && ((hw & 7U) == reg); // hi-reg ADD/MOV to low reg
+  }
+  if ((hw & 0xFF80U) == 0x4780U || (hw & 0xFF00U) == 0xDF00U || (hw & 0xF000U) == 0xF000U ||
+      (hw & 0xF800U) == 0xE800U) {
+    return reg <= 3U; // BLX/SWI/BL clobber r0..r3
+  }
+  if ((hw & 0xF800U) == 0x4800U || (hw & 0xF800U) == 0x9800U || (hw & 0xF000U) == 0xA000U) {
+    return ((hw >> 8) & 7U) == reg; // LDR [pc], LDR [sp], ADR/ADD sp
+  }
+  if ((hw & 0xFE00U) == 0x5600U || (hw & 0xF800U) == 0x5800U || (hw & 0xF800U) == 0x6800U ||
+      (hw & 0xF800U) == 0x7800U || (hw & 0xF800U) == 0x8800U) {
+    return (hw & 7U) == reg; // LDRSB/LDR/LDRH/LDRB/LDRSH
+  }
+  if ((hw & 0xFF00U) == 0xB200U || (hw & 0xFF00U) == 0xBA00U) return (hw & 7U) == reg; // SXTH/UXTH/REV*
+  if ((hw & 0xFE00U) == 0xBC00U) return (hw & (1U << reg)) != 0U; // POP
+  if ((hw & 0xF800U) == 0xC800U) {
+    return (hw & (1U << reg)) != 0U || ((hw >> 8) & 7U) == reg; // LDMIA + base writeback
+  }
+  if ((hw & 0xF800U) == 0xC000U) return ((hw >> 8) & 7U) == reg; // STMIA base writeback
+  return false;
 }
 
 // Look back in `bb` (and 1-hop predecessors) for an ARM `cmp rIdx, #imm` bound check.
@@ -69,8 +221,8 @@ std::optional<uint32_t> find_arm_case_count(BinaryView* view, const Ref<BasicBlo
 
     for (int k = static_cast<int>(nw) - (is_pred ? 2 : 1); k >= 0; --k) {
       const uint32_t w = rd_u32_le(p + k * 4);
-      // `cmp rIdx, #imm12` -> cond 001 1010 1 Rn 0000 imm12 (0x03500000 | Rn<<16)
-      if ((w & 0x0FFF0000U) == (0x03500000U | (idx_reg << 16))) {
+      // `cmp rIdx, #imm12` -> cond(!=0xF) 001 1010 1 Rn 0000 imm12 (0x03500000 | Rn<<16)
+      if ((w >> 28) != 0xFU && (w & 0x0FFF0000U) == (0x03500000U | (idx_reg << 16))) {
         const uint32_t imm = decode_arm_imm12(w & 0xFFFU);
         if (imm == 0 || imm > kMaxInlineCases) return std::nullopt;
         if (!is_pred) {
@@ -92,9 +244,8 @@ std::optional<uint32_t> find_arm_case_count(BinaryView* view, const Ref<BasicBlo
         }
         return std::nullopt;
       }
-      // Stop if another instruction sets flags (S bit on data processing) or overwrites idx_reg.
-      const uint32_t op_class = (w >> 25) & 7U;
-      if ((op_class == 0U || op_class == 1U) && ((w >> 20) & 1U) != 0U) break;
+      // Stop if an intervening instruction modifies flags or overwrites idx_reg.
+      if (arm_modifies_flags(w) || arm_writes_reg(w, idx_reg)) break;
     }
     return std::nullopt;
   };
@@ -156,7 +307,7 @@ void try_arm_inline_switch(BinaryView* view, Function* fn, Architecture* arch, P
       if (sw == 0 || !arch->GetInstructionInfo(sb, slot_va, 4, sinfo) || sinfo.length != 4) return;
       if (seen.insert(slot_va).second) targets.emplace_back(arch, slot_va);
     }
-    if (targets.size() >= 2 && !has_existing_branches(fn, arch, last_addr, seen)) {
+    if (targets.size() >= 2) {
       fn->SetAutoIndirectBranches(arch, last_addr, targets);
     }
     return;
@@ -194,7 +345,7 @@ void try_arm_inline_switch(BinaryView* view, Function* fn, Architecture* arch, P
         targets.emplace_back(tgt_thumb ? thumb_arch.GetPtr() : arch, tgt);
       }
     }
-    if (targets.size() >= 2 && !has_existing_branches(fn, arch, last_addr, seen)) {
+    if (targets.size() >= 2) {
       DataVariable existing;
       if (!view->GetDataVariableAtAddress(table_va, existing)) {
         view->DefineDataVariable(table_va, Type::ArrayType(Type::PointerType(4, Type::VoidType()), count));
@@ -297,6 +448,7 @@ void try_thumb1_inline_switch(BinaryView* view, Function* fn, Architecture* arch
       if ((hw & 0xF800U) == 0xA000U && ((hw >> 8) & 7U) == reg) {
         return ((pc + 4ULL) & ~3ULL) + static_cast<uint64_t>(hw & 0xFFU) * 4ULL;
       }
+      if (thumb16_writes_low_reg(hw, reg)) return std::nullopt;
     }
     return std::nullopt;
   };
@@ -364,8 +516,10 @@ void try_thumb1_inline_switch(BinaryView* view, Function* fn, Architecture* arch
         }
         break;
       }
-      // Stop if an intervening Thumb-1 ALU/shift/cmp instruction modifies NZCV flags.
-      if ((hw & 0xC000U) == 0x0000U || (hw & 0xFC00U) == 0x4000U || (hw & 0xFF00U) == 0x4500U) {
+      // Stop if an intervening Thumb-1 ALU/shift/cmp, BL/BLX/SWI, or write to key_reg clobbers flags/index.
+      if ((hw & 0xC000U) == 0x0000U || (hw & 0xFC00U) == 0x4000U || (hw & 0xFF00U) == 0x4500U ||
+          (hw & 0xFF80U) == 0x4780U || (hw & 0xFF00U) == 0xDF00U || (hw & 0xF000U) == 0xF000U ||
+          (hw & 0xF800U) == 0xE800U || thumb16_writes_low_reg(hw, key_reg)) {
         break;
       }
     }
@@ -400,14 +554,14 @@ void try_thumb1_inline_switch(BinaryView* view, Function* fn, Architecture* arch
       } else {
         off = static_cast<int64_t>(static_cast<int32_t>(rd_u32_le(tp + i * 4U)));
       }
-      tgt = static_cast<uint64_t>(static_cast<int64_t>(add_base) + (off << scale_shift)) & ~1ULL;
+      tgt = static_cast<uint64_t>(static_cast<int64_t>(add_base) + off * (1LL << scale_shift)) & ~1ULL;
     }
     if (!view->IsOffsetExecutable(tgt)) return;
     if (tgt >= table_va && tgt < table_end) return;
     if (tgt + 0x8000ULL < fn_start || tgt > fn_start + 0x40000ULL) return;
     if (seen.insert(tgt).second) targets.emplace_back(arch, tgt);
   }
-  if (targets.size() >= 2 && !has_existing_branches(fn, arch, dispatch_addr, seen)) {
+  if (targets.size() >= 2) {
     DataVariable existing;
     if (!view->GetDataVariableAtAddress(table_va, existing)) {
       Ref<Type> et = is_mov_pc ? Type::PointerType(4, Type::VoidType())
@@ -433,7 +587,10 @@ void run_arm_inline_switch_recovery(Ref<AnalysisContext> ctx) {
     if (!bb_arch) continue;
     const bool is_thumb = bb_arch->GetName().find("thumb") != std::string::npos;
     if (is_thumb) {
-      try_thumb1_inline_switch(view, fn, bb_arch, bb);
+      // Pure 16-bit Thumb-1 scanner applies only to Thumb-1 architectures (not Thumb-2 nx-aarch32-thumb).
+      if (!is_nx32_platform(plat)) {
+        try_thumb1_inline_switch(view, fn, bb_arch, bb);
+      }
     } else {
       try_arm_inline_switch(view, fn, bb_arch, plat, bb);
     }

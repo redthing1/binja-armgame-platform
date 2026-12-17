@@ -80,7 +80,7 @@ const char* nds_gx_cmd_name(uint8_t cmd) {
 }
 
 bool render_irq_bitmask(uint32_t u, uint32_t valid_mask, const char* (*name_fn)(uint32_t),
-                        HighLevelILTokenEmitter& tokens) {
+                        HighLevelILTokenEmitter& tokens, BNOperatorPrecedence precedence) {
   if (u == 0 || (u & ~valid_mask) != 0U) return false;
   std::vector<const char*> names;
   for (uint32_t b = 0; b < 32U; ++b) {
@@ -91,10 +91,13 @@ bool render_irq_bitmask(uint32_t u, uint32_t valid_mask, const char* (*name_fn)(
     }
   }
   if (names.empty()) return false;
+  const bool need_parens = names.size() > 1 && precedence > BitwiseOrOperatorPrecedence;
+  if (need_parens) tokens.AppendOpenParen();
   for (size_t i = 0; i < names.size(); ++i) {
     if (i > 0) tokens.Append(OperationToken, " | ");
     tokens.Append(TypeNameToken, names[i]);
   }
+  if (need_parens) tokens.AppendCloseParen();
   return true;
 }
 
@@ -112,13 +115,13 @@ class GbaIrqMaskRenderer : public ConstantRenderer {
 
   bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
                       HighLevelILTokenEmitter& tokens, DisassemblySettings*,
-                      BNOperatorPrecedence) override {
+                      BNOperatorPrecedence precedence) override {
     if (!type_has_name(type, "GbaIrqMask") &&
         !parent_context_matches(instr, "GbaIrqMask", /*allow_ordered_cmp=*/false, /*allow_bitwise=*/true)) {
       return false;
     }
     if (val < 0 || val > 0x3FFF) return false;
-    return render_irq_bitmask(static_cast<uint32_t>(val), 0x3FFFU, gba_irq_bit_name, tokens);
+    return render_irq_bitmask(static_cast<uint32_t>(val), 0x3FFFU, gba_irq_bit_name, tokens, precedence);
   }
 };
 
@@ -136,14 +139,14 @@ class NdsIrqMaskRenderer : public ConstantRenderer {
 
   bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
                       HighLevelILTokenEmitter& tokens, DisassemblySettings*,
-                      BNOperatorPrecedence) override {
+                      BNOperatorPrecedence precedence) override {
     if (!type_has_name(type, "NdsIrqMask") &&
         !parent_context_matches(instr, "NdsIrqMask", /*allow_ordered_cmp=*/false, /*allow_bitwise=*/true)) {
       return false;
     }
     const uint64_t u64 = static_cast<uint64_t>(val);
     if (u64 > 0xFFFFFFFFULL) return false;
-    return render_irq_bitmask(static_cast<uint32_t>(u64), 0x01FF3FFFU, nds_irq_bit_name, tokens);
+    return render_irq_bitmask(static_cast<uint32_t>(u64), 0x01FF3FFFU, nds_irq_bit_name, tokens, precedence);
   }
 };
 

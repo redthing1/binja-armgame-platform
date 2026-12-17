@@ -87,7 +87,7 @@ void emit_reg_list(std::vector<InstructionTextToken>& out, bool is_double, uint3
 
 // Read double register d:
 // In SplitSingle mode, buffer s(2d) and s(2d+1) through LLIL_TEMP before RegisterSplit
-// so Binary Ninja 6.0 binds multi-register incoming double parameters reliably.
+// so multi-register incoming double parameters bind reliably.
 ExprId read_d(LowLevelILFunction& il, uint32_t d, RegModel model, uint32_t temp_base) {
   if (model == RegModel::NativeDouble) {
     return il.Register(8, REG_D0 + d);
@@ -148,11 +148,12 @@ bool is_stock_armv7_broken_vfp(uint32_t w) {
       const uint32_t sm = ((w & 0xFU) << 1) | ((w >> 5) & 1U);
       if (sm + 1U < 32U) return true;
     }
-    // FLDMX / FSTMX (double multi load/store with odd imm8 >= 3, d0..d31 bounds)
+    // FLDMX / FSTMX (double multi load/store with odd imm8 >= 3, count <= 16, d0..d31 bounds)
     if (is_double && ((P == 0U && U == 1U) || (P == 1U && U == 0U && W == 1U)) && (imm8 & 1U) != 0U &&
         imm8 >= 3U) {
       const uint32_t start = (((w >> 12) & 0xFU) | (D << 4));
-      if (start + (imm8 / 2U) <= 32U) return true;
+      const uint32_t count = imm8 / 2U;
+      if (count <= 16U && start + count <= 32U) return true;
     }
   }
   return false;
@@ -266,7 +267,7 @@ bool format_text(uint32_t w, uint64_t addr, std::vector<InstructionTextToken>& o
     const uint32_t opc1 = (w >> 21) & 7U;
     const uint32_t L = (w >> 20) & 1U;
     const uint32_t rt = (w >> 12) & 0xFU;
-    if (!is_double && opc1 == 0U) {
+    if (!is_double && opc1 == 0U && ((w >> 5) & 3U) == 0U && (w & 0xFU) == 0U) {
       const uint32_t sn = (((w >> 16) & 0xFU) << 1) | ((w >> 7) & 1U);
       emit_mnem(out, "vmov" + cs);
       if (L) {
@@ -300,7 +301,7 @@ bool format_text(uint32_t w, uint64_t addr, std::vector<InstructionTextToken>& o
       }
       return true;
     }
-    if (!is_double && opc1 == 7U) {
+    if (!is_double && opc1 == 7U && ((w >> 5) & 7U) == 0U && (w & 0xFU) == 0U) {
       const uint32_t sreg = (w >> 16) & 0xFU;
       const char* sname = vfp_sysreg_name(sreg);
       if (!sname) return false;
@@ -401,7 +402,7 @@ bool format_text(uint32_t w, uint64_t addr, std::vector<InstructionTextToken>& o
       const uint32_t start = is_double ? ((D << 4) | vd_f) : ((vd_f << 1) | D);
       const uint32_t count = is_double ? (imm8 / 2U) : imm8;
       if (count == 0U) return false;
-      if (is_double && start + count > max_d) return false;
+      if (is_double && (count > 16U || start + count > max_d)) return false;
       if (!is_double && start + count > 32U) return false;
 
       if (rn == 13U && W == 1U && !L && P == 1U && U == 0U && !is_flx) {
@@ -584,7 +585,7 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
     const uint32_t opc1 = (w >> 21) & 7U;
     const uint32_t L = (w >> 20) & 1U;
     const uint32_t rt = (w >> 12) & 0xFU;
-    if (!is_double && opc1 == 0U) {
+    if (!is_double && opc1 == 0U && ((w >> 5) & 3U) == 0U && (w & 0xFU) == 0U) {
       const uint32_t sn = (((w >> 16) & 0xFU) << 1) | ((w >> 7) & 1U);
       cond_wrap(il, cond, [&]() {
         if (L) il.AddInstruction(il.SetRegister(4, REG_R0 + rt, il.Register(4, REG_S0 + sn)));
@@ -619,7 +620,7 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
       });
       return true;
     }
-    if (!is_double && opc1 == 7U) {
+    if (!is_double && opc1 == 7U && ((w >> 5) & 7U) == 0U && (w & 0xFU) == 0U) {
       const uint32_t sreg = (w >> 16) & 0xFU;
       if (!vfp_sysreg_name(sreg)) return false;
       cond_wrap(il, cond, [&]() {
@@ -725,7 +726,7 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
       const uint32_t count = is_double ? (imm8 / 2U) : imm8;
       const uint32_t byte_count = imm8 * 4U;
       if (count == 0U) return false;
-      if (is_double && start + count > max_d) return false;
+      if (is_double && (count > 16U || start + count > max_d)) return false;
       if (!is_double && start + count > 32U) return false;
 
       cond_wrap(il, cond, [&]() {

@@ -4,6 +4,7 @@
 #include <string>
 
 #include "armv7.h"
+#include "util.hpp"
 
 namespace armgame::abi {
 
@@ -12,8 +13,15 @@ using namespace armv7;
 
 namespace {
 
-bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, size_t& count,
-                        std::set<std::string>& seen) {
+bool is_hfa_scalar_float(const Ref<Type>& type, bool allow_extended_float) {
+  if (!type || !type->IsFloat()) return false;
+  const size_t w = type->GetWidth();
+  if (w == 4 || w == 8) return true;
+  return allow_extended_float && (w == 2 || w == 16);
+}
+
+bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, bool allow_extended_float, size_t& elem_size,
+                        size_t& count, std::set<std::string>& seen) {
   std::string key;
   if (type && type->GetClass() == NamedTypeReferenceClass) {
     if (auto ntr = type->GetNamedTypeReference()) {
@@ -32,7 +40,7 @@ bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, siz
   type = resolve_type(view, type);
   if (!type) return false;
 
-  if (type->IsFloat() && (type->GetWidth() == 4 || type->GetWidth() == 8)) {
+  if (is_hfa_scalar_float(type, allow_extended_float)) {
     if (elem_size == 0) elem_size = type->GetWidth();
     if (elem_size != type->GetWidth()) return false;
     return ++count <= 4;
@@ -43,7 +51,7 @@ bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, siz
     if (n == 0 || n > 4) return false;
     auto elem = type->GetChildType().GetValue();
     for (uint64_t i = 0; i < n; ++i) {
-      if (!collect_hfa_leaves(view, elem, elem_size, count, seen)) return false;
+      if (!collect_hfa_leaves(view, elem, allow_extended_float, elem_size, count, seen)) return false;
     }
     return true;
   }
@@ -51,29 +59,40 @@ bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, siz
   if (type->GetClass() == StructureTypeClass) {
     auto s = type->GetStructure();
     if (!s) return false;
-    const auto members = s->GetMembers();
+    std::vector<StructureMember> members;
+    if (view) {
+      const auto inherited = s->GetMembersIncludingInherited(view->GetTypeContainer());
+      members.reserve(inherited.size());
+      for (const auto& im : inherited) members.push_back(im.member);
+    } else {
+      members = s->GetMembers();
+    }
     if (members.empty()) return false;
-    if (s->GetStructureType() == StructStructureType) {
+    std::stable_sort(members.begin(), members.end(),
+                     [](const StructureMember& a, const StructureMember& b) { return a.offset < b.offset; });
+    if (s->GetStructureType() == StructStructureType || s->GetStructureType() == ClassStructureType) {
       uint64_t expected_off = 0;
       for (const auto& m : members) {
         if (m.offset != expected_off) return false; // padding or bitfield gap disqualifies HFA
         auto mt = m.type.GetValue();
-        if (!mt || mt->GetWidth() == 0) return false;
-        if (!collect_hfa_leaves(view, mt, elem_size, count, seen)) return false;
-        expected_off += mt->GetWidth();
+        if (!mt) return false;
+        const size_t before = count;
+        if (!collect_hfa_leaves(view, mt, allow_extended_float, elem_size, count, seen)) return false;
+        if (count <= before || elem_size == 0) return false;
+        expected_off += (count - before) * elem_size;
       }
       return expected_off == type->GetWidth();
     }
     if (s->GetStructureType() == UnionStructureType) {
-      // ARM AAPCS §4.3.5.1: A union is an HFA if all members are HFAs with the same base type
-      // and the union size equals max_member_count * elem_size (<= 4 elements total).
+      // ARM AAPCS §4.3.5.1 / AAPCS64 §5.9.5: A union is an HFA if all members are HFAs with the
+      // same base type and the union size equals max_member_count * elem_size (<= 4 elements total).
       size_t max_member_leaves = 0;
       for (const auto& m : members) {
         if (m.offset != 0) return false;
         auto mt = m.type.GetValue();
-        if (!mt || mt->GetWidth() == 0) return false;
+        if (!mt) return false;
         size_t m_count = 0;
-        if (!collect_hfa_leaves(view, mt, elem_size, m_count, seen)) return false;
+        if (!collect_hfa_leaves(view, mt, allow_extended_float, elem_size, m_count, seen)) return false;
         if (m_count > max_member_leaves) max_member_leaves = m_count;
       }
       if (max_member_leaves == 0 || elem_size == 0) return false;
@@ -85,12 +104,6 @@ bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, siz
   }
 
   return false;
-}
-
-int64_t align_up(int64_t val, int64_t align) {
-  if (align <= 1) return val;
-  const int64_t rem = val % align;
-  return rem ? (val + (align - rem)) : val;
 }
 
 } // namespace
@@ -109,18 +122,42 @@ Ref<Type> resolve_type(BinaryView* view, Ref<Type> type) {
   return type;
 }
 
-HfaInfo classify_hfa(BinaryView* view, Ref<Type> type) {
+HfaInfo classify_hfa(BinaryView* view, Ref<Type> type, bool allow_extended_float) {
   HfaInfo info;
   std::set<std::string> seen;
-  if (collect_hfa_leaves(view, std::move(type), info.elem_size, info.count, seen) && info.count >= 1 &&
-      info.count <= 4) {
+  if (collect_hfa_leaves(view, std::move(type), allow_extended_float, info.elem_size, info.count, seen) &&
+      info.count >= 1 && info.count <= 4) {
     info.is_hfa = true;
   }
   return info;
 }
 
+void advance_custom_aapcs32_cursors(const ValueLocation& loc, uint32_t& ncrn, int64_t& nsaa, bool* s_used_16,
+                                    uint32_t* q_idx, size_t fallback_stack_size) {
+  const size_t default_sz =
+      (!loc.indirect && loc.components.size() == 1U) ? std::max<size_t>(4U, fallback_stack_size) : 4U;
+  for (const auto& c : loc.components) {
+    if (c.variable.type == RegisterVariableSourceType) {
+      const uint32_t r = static_cast<uint32_t>(c.variable.storage);
+      if (r >= REG_R0 && r <= REG_R3) {
+        const uint32_t next_r = (r - REG_R0) + 1U;
+        if (next_r > ncrn) ncrn = next_r;
+      } else if (s_used_16 && r >= REG_S0 && r < REG_S0 + 16U) {
+        s_used_16[r - REG_S0] = true;
+      } else if (q_idx && r >= REG_Q0 && r < REG_Q0 + 4U) {
+        const uint32_t next_q = (r - REG_Q0) + 1U;
+        if (next_q > *q_idx) *q_idx = next_q;
+      }
+    } else if (c.variable.type == StackVariableSourceType) {
+      const int64_t sz = static_cast<int64_t>(c.size.value_or(default_sz));
+      const int64_t end = align_up_i64(c.variable.storage + std::max<int64_t>(4, sz), 4);
+      if (end > nsaa) nsaa = end;
+    }
+  }
+}
+
 ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64_t& nsaa,
-                                           const std::optional<std::set<uint32_t>>& permitted_regs) {
+                                           const std::optional<std::set<uint32_t>>& permitted_regs, bool indirect) {
   const size_t width = type ? std::max<size_t>(1, type->GetWidth()) : 4;
   const size_t align = std::clamp<size_t>(type ? type->GetAlignment() : 4, 4, 8);
   const uint32_t words = static_cast<uint32_t>((width + 3) / 4);
@@ -128,8 +165,7 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
   // Rule C.3: if alignment == 8, round NCRN up to next even register.
   if (align >= 8 && (ncrn & 1U)) ++ncrn;
 
-  // Rule C.4: fits completely in remaining core registers r0..r3 (regardless of prior VFP stack spills;
-  // core register exhaustion is tracked by ncrn == 4).
+  // Rule C.4: fits completely in remaining core registers r0..r3.
   if (ncrn + words <= 4U) {
     bool all_permitted = true;
     if (permitted_regs.has_value()) {
@@ -142,23 +178,24 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
     }
     if (all_permitted) {
       if (words == 1U) {
-        // Single-component ValueLocation leaves .size unset for BN heuristic matching.
         const uint32_t reg = REG_R0 + ncrn;
         ncrn += 1U;
-        return ValueLocation(Variable::Register(reg));
+        return ValueLocation({ValueLocationComponent(Variable::Register(reg))}, indirect, std::nullopt);
       }
       std::vector<ValueLocationComponent> comps;
       comps.reserve(words);
       for (uint32_t j = 0; j < words; ++j) {
-        comps.emplace_back(Variable::Register(REG_R0 + ncrn + j), static_cast<int64_t>(j * 4U), 4U);
+        const size_t off = j * 4U;
+        const size_t chunk = std::min<size_t>(4U, width - off);
+        comps.emplace_back(Variable::Register(REG_R0 + ncrn + j), static_cast<int64_t>(off), chunk);
       }
       ncrn += words;
-      return ValueLocation(comps);
+      return ValueLocation(comps, indirect, std::nullopt);
     }
   }
 
   // Rule C.5: composite larger than remaining core regs with NSAA == 0 splits across r[ncrn..3] + stack.
-  if (nsaa == 0 && ncrn < 4U && type && type->GetClass() == StructureTypeClass && words > (4U - ncrn)) {
+  if (!indirect && nsaa == 0 && ncrn < 4U && type && type->GetClass() == StructureTypeClass && words > (4U - ncrn)) {
     bool all_permitted = true;
     const uint32_t reg_words = 4U - ncrn;
     if (permitted_regs.has_value()) {
@@ -171,21 +208,23 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
     }
     if (all_permitted) {
       std::vector<ValueLocationComponent> comps;
+      comps.reserve(reg_words + 1U);
       for (uint32_t j = 0; j < reg_words; ++j) {
         comps.emplace_back(Variable::Register(REG_R0 + ncrn + j), static_cast<int64_t>(j * 4U), 4U);
       }
-      const uint32_t stack_bytes = (words - reg_words) * 4U;
-      comps.emplace_back(Variable::StackOffset(0), static_cast<int64_t>(reg_words * 4U), stack_bytes);
+      const size_t reg_bytes = reg_words * 4U;
+      const size_t tail_bytes = width - reg_bytes;
+      comps.emplace_back(Variable::StackOffset(0), static_cast<int64_t>(reg_bytes), tail_bytes);
       ncrn = 4U;
-      nsaa = static_cast<int64_t>(stack_bytes);
+      nsaa = static_cast<int64_t>((words - reg_words) * 4U);
       return ValueLocation(comps);
     }
   }
 
   // Rule C.6: spill completely onto naturally aligned stack slot; mark NCRN exhausted.
   ncrn = 4U;
-  nsaa = align_up(nsaa, static_cast<int64_t>(align));
-  ValueLocation loc(Variable::StackOffset(nsaa));
+  nsaa = align_up_i64(nsaa, static_cast<int64_t>(align));
+  ValueLocation loc({ValueLocationComponent(Variable::StackOffset(nsaa))}, indirect, std::nullopt);
   nsaa += static_cast<int64_t>(words * 4U);
   return loc;
 }

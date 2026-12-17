@@ -33,7 +33,7 @@ void append_profile_intrinsics(IsaProfile profile, std::vector<uint32_t>& out) {
       out.push_back(id);
     }
   } else if (profile == IsaProfile::Armv5TE) {
-    for (uint32_t id = INTRIN_CP15_DRAIN_WB; id <= INTRIN_CP15_SET_ICACHE_LOCK; ++id) {
+    for (uint32_t id = INTRIN_CP15_DRAIN_WB; id <= INTRIN_CP15_DCACHE_CLEAN_INV_INDEX; ++id) {
       out.push_back(id);
     }
   }
@@ -88,6 +88,7 @@ std::string intrinsic_name(uint32_t id) {
     case INTRIN_CP15_SET_DCACHE_LOCK: return "__cp15_set_dcache_lockdown";
     case INTRIN_CP15_GET_ICACHE_LOCK: return "__cp15_get_icache_lockdown";
     case INTRIN_CP15_SET_ICACHE_LOCK: return "__cp15_set_icache_lockdown";
+    case INTRIN_CP15_DCACHE_CLEAN_INV_INDEX: return "__cp15_dcache_clean_invalidate_index";
     default: return "";
   }
 }
@@ -103,6 +104,7 @@ std::vector<NameAndType> intrinsic_inputs(uint32_t id) {
       return {NameAndType("addr", u32)};
     case INTRIN_CP15_DCACHE_CLEAN_INDEX:
     case INTRIN_CP15_DCACHE_INV_INDEX:
+    case INTRIN_CP15_DCACHE_CLEAN_INV_INDEX:
       return {NameAndType("index", u32)};
     case INTRIN_CP15_WRITE_SCTLR:
     case INTRIN_CP15_SET_DTCM:
@@ -251,7 +253,8 @@ bool lift_arm32_cp15(IsaProfile profile, LowLevelILFunction& il, uint32_t w) {
       if (crm == 10U && opc2 == 1U) return emit_write(INTRIN_CP15_DCACHE_CLEAN);
       if (crm == 10U && opc2 == 2U) return emit_write(INTRIN_CP15_DCACHE_CLEAN_INDEX);
       if (crm == 13U && opc2 == 1U) return emit_write(INTRIN_CP15_ICACHE_PREFETCH);
-      if (crm == 14U && (opc2 == 1U || opc2 == 2U)) return emit_write(INTRIN_CP15_DCACHE_CLEAN_INV);
+      if (crm == 14U && opc2 == 1U) return emit_write(INTRIN_CP15_DCACHE_CLEAN_INV);
+      if (crm == 14U && opc2 == 2U) return emit_write(INTRIN_CP15_DCACHE_CLEAN_INV_INDEX);
     }
     // c9: Cache lockdown (crm=0, opc2=0/1) and DTCM/ITCM region registers (crm=1, opc2=0/1)
     if (crn == 9U && crm == 0U && (opc2 == 0U || opc2 == 1U)) {

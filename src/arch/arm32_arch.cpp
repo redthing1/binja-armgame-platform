@@ -141,15 +141,15 @@ bool is_indirect_call_branch_op(Operation op) {
   }
 }
 
-bool is_mov_lr_pc_or_add_lr_pc_0(const Instruction& instr) {
+bool is_mov_lr_pc_or_add_lr_pc_0(const Instruction& instr, uint64_t addr) {
   if (!is_arm_unconditional(instr.cond)) return false;
   if (instr.operation == ARMV7_MOV && instr.operands[0].cls == REG && instr.operands[0].reg == REG_LR &&
       instr.operands[1].cls == REG && instr.operands[1].reg == REG_PC) {
     return true;
   }
-  if (instr.operation == ARMV7_ADD && instr.operands[0].cls == REG && instr.operands[0].reg == REG_LR &&
-      instr.operands[1].cls == REG && instr.operands[1].reg == REG_PC && instr.operands[2].cls == IMM &&
-      instr.operands[2].imm == 0) {
+  // Upstream armv7_decompose normalizes `add lr, pc, #0` (0xE28FE000) into `ARMV7_ADR lr, (addr + 8)`.
+  if (instr.operation == ARMV7_ADR && instr.operands[0].cls == REG && instr.operands[0].reg == REG_LR &&
+      instr.operands[1].cls == LABEL && instr.operands[1].imm == static_cast<uint32_t>(addr + 8ULL)) {
     return true;
   }
   return false;
@@ -290,11 +290,15 @@ std::vector<uint32_t> ArmGameArchitecture::GetAllRegisters() {
 }
 
 BNRegisterInfo ArmGameArchitecture::GetRegisterInfo(uint32_t reg) {
+  if (reg >= REG_R0 && reg <= REG_R15) return {reg, 0, 4, NoExtend};
   if (has_vfpv2(m_profile)) {
     if (reg >= REG_S0 && reg <= REG_S31) return {reg, 0, 4, NoExtend};
     if (reg == REGS_FPSCR) return {REGS_FPSCR, 0, 4, NoExtend};
   }
   if (reg == FAKEREG_SYSCALL_INFO) return {FAKEREG_SYSCALL_INFO, 0, 4, NoExtend};
+  if ((reg >= REG_S0 && reg <= REG_S31) || (reg >= REG_D0 && reg <= REG_D31) || (reg >= REG_Q0 && reg <= REG_Q15)) {
+    return {0, 0, 0, NoExtend};
+  }
   return m_stockArm->GetRegisterInfo(reg);
 }
 
@@ -498,7 +502,7 @@ bool ArmGameArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t
   }
 
   // ARMv4T / classic ARM indirect call sequence: `mov lr, pc; bx rN` (or `add lr, pc, #0; <pc-branch>`).
-  if (len >= 8 && is_mov_lr_pc_or_add_lr_pc_0(instr)) {
+  if (len >= 8 && is_mov_lr_pc_or_add_lr_pc_0(instr, addr)) {
     const uint32_t w2 = rd_u32_le(data + 4);
     if (is_valid_arm32_encoding(m_profile, w2) && !is_custom_lifted_arm32(m_profile, w2)) {
       Instruction branch_instr;
@@ -523,8 +527,7 @@ bool ArmGameArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t
   }
 
   len = 4;
-  GetLowLevelILForArmInstruction(this, addr, il, instr, 4);
-  return true;
+  return GetLowLevelILForArmInstruction(this, addr, il, instr, 4);
 }
 
 bool ArmGameArchitecture::CanAssemble() { return m_stockArm->CanAssemble(); }

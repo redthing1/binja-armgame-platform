@@ -58,6 +58,8 @@ TEST_CASE("ARMv5TE CP15 cache, TCM, SCTLR, and PU intrinsics lift cleanly") {
       0xee190f10U, // mrc p15, 0, r0, c9, c0, 0  (__cp15_get_dcache_lockdown)
       0xee090f30U, // mcr p15, 0, r0, c9, c0, 1  (__cp15_set_icache_lockdown)
       0xee060f13U, // mcr p15, 0, r0, c6, c3, 0  (__cp15_set_pu_region(3, r0))
+      0xee070f3eU, // mcr p15, 0, r0, c7, c14, 1 (__cp15_dcache_clean_invalidate)
+      0xee070f5eU, // mcr p15, 0, r0, c7, c14, 2 (__cp15_dcache_clean_invalidate_index)
       0xe12fff1eU, // bx lr
   });
   CHECK_MSG(llil.find("__cp15_drain_write_buffer") != std::string::npos, llil);
@@ -68,6 +70,8 @@ TEST_CASE("ARMv5TE CP15 cache, TCM, SCTLR, and PU intrinsics lift cleanly") {
   CHECK_MSG(llil.find("__cp15_get_dcache_lockdown") != std::string::npos, llil);
   CHECK_MSG(llil.find("__cp15_set_icache_lockdown") != std::string::npos, llil);
   CHECK_MSG(llil.find("__cp15_set_pu_region") != std::string::npos, llil);
+  CHECK_MSG(llil.find("__cp15_dcache_clean_invalidate(") != std::string::npos, llil);
+  CHECK_MSG(llil.find("__cp15_dcache_clean_invalidate_index(") != std::string::npos, llil);
 }
 
 TEST_CASE("stock aarch64 and armv7/thumb2 hooks register cleanly and fix armv7 VFP & syscall_info") {

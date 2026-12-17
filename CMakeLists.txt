@@ -10,6 +10,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 option(ARMGAME_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(ARMGAME_WERROR "Treat compiler warnings as errors" OFF)
 
 find_path(BN_API_PATH NAMES binaryninjaapi.h HINTS "$ENV{BN_API_PATH}" REQUIRED)
 set(HEADLESS ON CACHE BOOL "Build without Binary Ninja UI support")
@@ -56,6 +57,7 @@ add_library(armgame_backend STATIC
   src/abi/aapcs_common.cpp
   src/abi/aapcs_eabi.cpp
   src/abi/aapcs_vfp.cpp
+  src/abi/aapcs64.cpp
   src/abi/syscall_cc.cpp
   src/platform/clang_target.cpp
   src/platform/types.cpp
@@ -97,16 +99,16 @@ set_target_properties(armgame_backend PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON
 )
 if(MSVC)
-  target_compile_options(armgame_backend PRIVATE /W4 /WX)
+  target_compile_options(armgame_backend PRIVATE /W4 $<$<BOOL:${ARMGAME_WERROR}>:/WX>)
 else()
-  target_compile_options(armgame_backend PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(armgame_backend PRIVATE -Wall -Wextra $<$<BOOL:${ARMGAME_WERROR}>:-Werror>)
 endif()
 
 if(ARMGAME_SANITIZE)
   if(MSVC)
-    target_compile_options(armgame_backend PRIVATE /fsanitize=address)
+    target_compile_options(armgame_backend PUBLIC /fsanitize=address)
   else()
-    target_compile_options(armgame_backend PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_compile_options(armgame_backend PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(armgame_backend PUBLIC -fsanitize=address,undefined)
   endif()
 endif()
@@ -114,9 +116,9 @@ endif()
 add_library(binja_armgame_platform SHARED src/plugin.cpp)
 target_link_libraries(binja_armgame_platform PRIVATE armgame_backend)
 if(MSVC)
-  target_compile_options(binja_armgame_platform PRIVATE /W4 /WX)
+  target_compile_options(binja_armgame_platform PRIVATE /W4 $<$<BOOL:${ARMGAME_WERROR}>:/WX>)
 else()
-  target_compile_options(binja_armgame_platform PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(binja_armgame_platform PRIVATE -Wall -Wextra $<$<BOOL:${ARMGAME_WERROR}>:-Werror>)
 endif()
 set_target_properties(binja_armgame_platform PROPERTIES
   PREFIX ""
@@ -148,9 +150,9 @@ if(BUILD_TESTING)
   target_include_directories(armgame_platform_test PRIVATE test)
   target_link_libraries(armgame_platform_test PRIVATE armgame_backend)
   if(MSVC)
-    target_compile_options(armgame_platform_test PRIVATE /W4 /WX)
+    target_compile_options(armgame_platform_test PRIVATE /W4 $<$<BOOL:${ARMGAME_WERROR}>:/WX>)
   else()
-    target_compile_options(armgame_platform_test PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(armgame_platform_test PRIVATE -Wall -Wextra $<$<BOOL:${ARMGAME_WERROR}>:-Werror>)
   endif()
   set_target_properties(armgame_platform_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"

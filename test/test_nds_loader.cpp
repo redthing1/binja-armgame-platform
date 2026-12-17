@@ -184,6 +184,14 @@ TEST_CASE("NDS/DSi loaders parse 16B autoloads, DSi MBK NWRAM, overlays, OS_IrqH
   CHECK_MSG(bv9->GetSectionByName(".ovl_0") != nullptr, "expected auto-selected .ovl_0 section");
   CHECK_MSG(bv9->GetSectionByName(".io.dsi") != nullptr, "expected DSi .io.dsi section");
   CHECK_MSG(bv9->GetSectionByName(".nwram_A") != nullptr, "expected DSi .nwram_A section");
+  // Verify all section names in DSi ARM9 view are unique (no duplicate `.ram` sections around DTCM).
+  {
+    std::vector<std::string> sec_names;
+    for (const auto& s : bv9->GetSections()) sec_names.push_back(s->GetName());
+    std::sort(sec_names.begin(), sec_names.end());
+    CHECK_MSG(std::adjacent_find(sec_names.begin(), sec_names.end()) == sec_names.end(),
+              "duplicate section name found in NDS/DSi ARM9 view");
+  }
 
   auto p9 = Platform::GetByName("nds-arm9");
   // ITCM 16B autoload ctor table walked -> function @ 0x01FF8000 seeded!
@@ -307,7 +315,7 @@ TEST_CASE("NDS BLZ-8 real compressed payload, BuildInfo offset disambiguation, I
   std::vector<uint8_t> itcm(0x40, 0);
   put32(itcm, 0x00, {0xE59F0008, 0xE5901000, 0xE12FFF11, 0xE12FFF1E, 0x02000400});
 
-  auto v = make_view(p9, 0x02000000ULL, ram, SegmentReadable | SegmentExecutable);
+  auto v = make_view(p9, 0x02000000ULL, ram);
   v->AddAutoSection(".arm9.text", 0x02000000ULL, 0x400ULL, ReadOnlyCodeSectionSemantics);
   // Map writable data/stack/OS_IRQTable region (0x02000400..0x02001000) cleanly!
   auto mm = v->GetMemoryMap();
@@ -327,6 +335,66 @@ TEST_CASE("NDS BLZ-8 real compressed payload, BuildInfo offset disambiguation, I
             "expected OS_IRQTable[0] callback discovered via ITCM OS_IrqHandler literal pool");
   CHECK_MSG(v->GetAnalysisFunction(p9t, 0x02000300ULL) != nullptr,
             "expected Thumb thread entry discovered via structural stripped OS_CreateThread");
+}
+
+TEST_CASE("DSi split NWRAM bank uses unique section names and non-default loader.nds.overlay persists across .bndb reopen") {
+  // 1. Place Bank A (64K @ 0x03020000..0x03030000) in the middle of Bank B (256K @ 0x03000000..0x03040000)
+  //    so Bank B splits into two non-contiguous windows that must get distinct section names.
+  auto split_rom = build_synthetic_nds_rom(true);
+  // MBK6 (Bank A): start=0x03020000 (2<<4), size=1 (64K -> 1<<12), end=0x03030000 (3<<20)
+  wr_u32_le(split_rom.data() + 0x194, (3U << 20) | (1U << 12) | (2U << 4));
+  // MBK7 (Bank B): start=0x03000000 (0<<3), size=3 (256K -> 3<<12), end=0x03040000 (8<<19)
+  wr_u32_le(split_rom.data() + 0x198, (8U << 19) | (3U << 12) | (0U << 3));
+
+  DataBuffer rom_buf(split_rom.data(), split_rom.size());
+  auto bv = Load(rom_buf, false, R"({"loader.nds.overlay":"1","analysis.linearSweep.autorun":false})");
+  REQUIRE(bv != nullptr);
+  CHECK_MSG(bv->GetTypeName() == "NDS ARM9", "expected NDS ARM9 default view, got " << bv->GetTypeName());
+
+  // Both pieces of split Bank B must exist with distinct section names.
+  CHECK_MSG(bv->GetSectionByName(".nwram_A") != nullptr, "expected .nwram_A");
+  CHECK_MSG(bv->GetSectionByName(".nwram_B") != nullptr, "expected first split .nwram_B piece");
+  CHECK_MSG(bv->GetSectionByName(".nwram_B.1") != nullptr, "expected second split .nwram_B.1 piece");
+  {
+    std::vector<std::string> names;
+    for (const auto& s : bv->GetSections()) names.push_back(s->GetName());
+    std::sort(names.begin(), names.end());
+    CHECK_MSG(std::adjacent_find(names.begin(), names.end()) == names.end(),
+              "split DSi NWRAM created duplicate section names");
+  }
+
+  // Non-default `loader.nds.overlay = "1"` must map `.ovl_1` (not `.ovl_0`) and survive `.bndb` reopen!
+  CHECK_MSG(bv->GetSectionByName(".ovl_1") != nullptr, "expected .ovl_1 when loader.nds.overlay=1");
+  CHECK_MSG(bv->GetSectionByName(".ovl_0") == nullptr, "unexpected .ovl_0 when loader.nds.overlay=1");
+
+  const std::string tmp_path =
+      (std::filesystem::temp_directory_path() / "armgame_test_nds_ovl_reopen.bndb").string();
+  std::filesystem::remove(tmp_path);
+  REQUIRE(bv->CreateDatabase(tmp_path));
+  bv->GetFile()->Close();
+
+  auto rbv = Load(tmp_path, true);
+  REQUIRE(rbv != nullptr);
+  CHECK_MSG(rbv->GetSectionByName(".ovl_1") != nullptr, "reopened NDS .bndb lost non-default .ovl_1");
+  CHECK_MSG(rbv->GetSectionByName(".ovl_0") == nullptr, "reopened NDS .bndb reverted to default .ovl_0");
+  CHECK_MSG(rbv->GetSectionByName(".nwram_B.1") != nullptr, "reopened NDS .bndb lost .nwram_B.1");
+  rbv->GetFile()->Close();
+  std::filesystem::remove(tmp_path);
+
+  // 2. extract_nds_autoloads must unconditionally reject overlapping blocks_off (even on fallback passes).
+  {
+    std::vector<uint8_t> img(0x100, 0);
+    // 12B autoload descriptor @ +0x40..0x4C: vma=0x01FF8000, size=0x20, bss=0
+    wr_u32_le(img.data() + 0x40, 0x01FF8000U);
+    wr_u32_le(img.data() + 0x44, 0x20U);
+    wr_u32_le(img.data() + 0x48, 0U);
+    // Case A: blocks_start inside [list_start, list_end) (+0x44)
+    auto ov1 = extract_nds_autoloads(img, 0x02000000U, 0x02000040U, 0x0200004CU, 0x02000044U);
+    CHECK_MSG(ov1.empty(), "extract_nds_autoloads must reject blocks_off inside [list_off, list_end_off)");
+    // Case B: blocks_start before list (+0x30) with payload size 0x20 overrunning into +0x40..0x4C
+    auto ov2 = extract_nds_autoloads(img, 0x02000000U, 0x02000040U, 0x0200004CU, 0x02000030U);
+    CHECK_MSG(ov2.empty(), "extract_nds_autoloads must reject blocks_off < list_off overrunning list_off");
+  }
 }
 
 } // namespace

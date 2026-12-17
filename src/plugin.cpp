@@ -1,3 +1,4 @@
+#include "abi/aapcs64.hpp"
 #include "abi/aapcs_eabi.hpp"
 #include "abi/aapcs_vfp.hpp"
 #include "abi/syscall_cc.hpp"
@@ -52,8 +53,11 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   auto hookedArm = Architecture::GetByName("armv7");
   auto hookedThumb = Architecture::GetByName("thumb2");
   auto hookedArm64 = Architecture::GetByName("aarch64");
+  hookedArm64->RegisterCallingConvention(new armgame::abi::Aapcs64Convention(hookedArm64));
   hookedArm64->RegisterCallingConvention(new armgame::abi::Nx64SvcCallingConvention(hookedArm64));
+  hookedArm->RegisterCallingConvention(new armgame::abi::Armv7VfpConvention(hookedArm));
   hookedArm->RegisterCallingConvention(new armgame::abi::Nx32SvcCallingConvention(hookedArm));
+  hookedThumb->RegisterCallingConvention(new armgame::abi::Armv7VfpConvention(hookedThumb));
   hookedThumb->RegisterCallingConvention(new armgame::abi::Nx32SvcCallingConvention(hookedThumb));
 
   for (armgame::IsaProfile profile :
@@ -64,12 +68,13 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
     Architecture::Register(arm);
     Architecture::Register(thumb);
 
-    auto* armEabi = new armgame::abi::AapcsEabiConvention(arm);
+    const bool vfpv2 = armgame::has_vfpv2(profile);
+    auto* armEabi = new armgame::abi::AapcsEabiConvention(arm, vfpv2);
     arm->RegisterCallingConvention(armEabi);
-    auto* thumbEabi = new armgame::abi::AapcsEabiConvention(thumb);
+    auto* thumbEabi = new armgame::abi::AapcsEabiConvention(thumb, vfpv2);
     thumb->RegisterCallingConvention(thumbEabi);
 
-    if (armgame::has_vfpv2(profile)) {
+    if (vfpv2) {
       auto* armVfp = new armgame::abi::AapcsVfpConvention(arm);
       arm->RegisterCallingConvention(armVfp);
       arm->SetDefaultCallingConvention(armVfp);
@@ -116,7 +121,12 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   armgame::render::register_gba_nds_renderers();
   armgame::loader::register_armgame_loaders();
 
-  auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
+  auto baseModWf = Workflow::Get("core.module.metaAnalysis");
+  if (!baseModWf) {
+    LogError("ARM Game Platform could not find core.module.metaAnalysis workflow.");
+    return false;
+  }
+  auto modWf = baseModWf->Clone("core.module.metaAnalysis");
   if (!armgame::platform::register_platform_type_activity(modWf) ||
       !armgame::analysis::register_switch_helpers_activity(modWf) ||
       !armgame::analysis::register_gba_discover_activity(modWf) ||
@@ -128,7 +138,12 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
     return false;
   }
 
-  auto fnWf = Workflow::Get("core.function.metaAnalysis")->Clone("core.function.metaAnalysis");
+  auto baseFnWf = Workflow::Get("core.function.metaAnalysis");
+  if (!baseFnWf) {
+    LogError("ARM Game Platform could not find core.function.metaAnalysis workflow.");
+    return false;
+  }
+  auto fnWf = baseFnWf->Clone("core.function.metaAnalysis");
   if (!armgame::analysis::register_lifted_rewrites_activity(fnWf) ||
       !armgame::analysis::register_arm_switch_workflow(fnWf) || !Workflow::RegisterWorkflow(fnWf)) {
     LogError("ARM Game Platform failed to register function workflow.");

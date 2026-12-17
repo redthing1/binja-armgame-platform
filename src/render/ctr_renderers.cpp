@@ -42,6 +42,8 @@ class CtrIpcHeaderRenderer : public ConstantRenderer {
                          parent_context_matches(instr, "CtrIpcHeader");
     if (!matched) return false;
 
+    const uint64_t hi = static_cast<uint64_t>(val) >> 32;
+    if (hi != 0ULL && hi != 0xFFFFFFFFULL) return false;
     const uint32_t u = static_cast<uint32_t>(val);
     // Bits [15:12] are architecturally reserved (0) in 3DS IPC headers.
     if (((u >> 12) & 0xFU) != 0U) return false;
@@ -83,6 +85,8 @@ class CtrResultRenderer : public ConstantRenderer {
       return false;
     }
 
+    const uint64_t hi = static_cast<uint64_t>(val) >> 32;
+    if (hi != 0ULL && hi != 0xFFFFFFFFULL) return false;
     const uint32_t u = static_cast<uint32_t>(val);
     if (u == 0) {
       // Preserve clean `(int32_t)res < 0` / `res >= 0` R_FAILED/R_SUCCEEDED checks as numeric 0 or OK.

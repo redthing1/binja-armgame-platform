@@ -41,19 +41,8 @@ Ref<Type> const_ptr(size_t width, Ref<Type> pointee) {
   return Type::PointerType(width, TypeBuilder(std::move(pointee)).SetConst(true).Finalize());
 }
 
-bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) {
-  uint8_t b[2];
-  if (view->Read(b, addr, 2) != 2) return false;
-  out = rd_u16_le(b);
-  return true;
-}
-
-bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
-  uint8_t b[4];
-  if (view->Read(b, addr, 4) != 4) return false;
-  out = rd_u32_le(b);
-  return true;
-}
+inline bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) { return read_view_u16(view, addr, out); }
+inline bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) { return read_view_u32(view, addr, out); }
 
 bool is_stack_addr(const LowLevelILInstruction& expr, uint32_t sp_reg) {
   if (expr.operation == LLIL_REG) {
@@ -116,11 +105,13 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
   if (total_bytes == 0 || total_bytes > max_bytes) return std::nullopt;
 
   const bool nx64 = is_nx64_platform(plat);
-  const bool is_thumb = !nx64 && arch->GetName().find("thumb") != std::string::npos;
 
-  // Fast raw-byte pre-filter: skip 99.9% of small functions without triggering LLIL lifting.
+  // Fast raw-byte pre-filter: inspect each block with its own architecture (handles mixed Thumb->ARM shims).
   bool has_raw_svc = false;
   for (const auto& bb : bbs) {
+    auto bb_arch = bb->GetArchitecture();
+    if (!bb_arch) bb_arch = arch;
+    const bool bb_thumb = !nx64 && bb_arch->GetName().rfind("thumb", 0) == 0;
     DataBuffer buf = view->ReadBuffer(bb->GetStart(), static_cast<size_t>(bb->GetLength()));
     const auto* p = static_cast<const uint8_t*>(buf.GetData());
     const size_t n = buf.GetLength();
@@ -131,7 +122,7 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
           break;
         }
       }
-    } else if (is_thumb) {
+    } else if (bb_thumb) {
       for (size_t off = 0; off + 2 <= n; off += 2) {
         if ((rd_u16_le(p + off) & 0xFF00U) == 0xDF00U) {
           has_raw_svc = true;
@@ -169,8 +160,11 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
   for (size_t i = 0; i < n; ++i) {
     const auto instr = llil->GetInstruction(i);
     if (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL) return std::nullopt;
-    if (instr.operation == LLIL_INTRINSIC && !is_benign_hint_intrinsic(arch, instr.GetIntrinsic())) {
-      return std::nullopt;
+    if (instr.operation == LLIL_INTRINSIC) {
+      Architecture* ia = arch_for_function_address(fn, instr.address);
+      if (!is_benign_hint_intrinsic(ia ? ia : arch.GetPtr(), instr.GetIntrinsic())) {
+        return std::nullopt;
+      }
     }
 
     if (instr.operation == LLIL_SYSCALL) {
@@ -203,16 +197,23 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
       } else if (instr.operation == LLIL_SET_REG &&
                  is_return_reg(arch, instr.GetDestRegister<LLIL_SET_REG>(), nx64)) {
         const auto src = instr.GetSourceExpr<LLIL_SET_REG>();
-        if (src.operation == LLIL_LOAD) return std::nullopt;
-        if (is_swi && src.operation == LLIL_REG) {
+        const uint32_t dst_reg = instr.GetDestRegister<LLIL_SET_REG>();
+        if (src.operation == LLIL_REG && src.GetSourceRegister<LLIL_REG>() == dst_reg) {
+          // Benign self-copy (`mov r0, r0` / `mov x0, x0`).
+        } else if (is_swi && src.operation == LLIL_REG) {
           post_r0_from_reg = src.GetSourceRegister<LLIL_REG>();
+        } else {
+          // Post-SVC overwrite of r0/x0 (e.g. `svcCloseHandle(h); return 0;` or load into r0):
+          // this is a caller returning a synthesized value, not a thin SVC wrapper.
+          return std::nullopt;
         }
       }
     }
   }
   if (svc_count != 1) return std::nullopt;
 
-  const bool thumb = arch->GetName().rfind("thumb", 0) == 0;
+  Architecture* svc_arch = arch_for_function_address(fn, svc_addr);
+  const bool thumb = (svc_arch ? svc_arch : arch.GetPtr())->GetName().rfind("thumb", 0) == 0;
   uint32_t imm = 0;
   if (nx64) {
     uint32_t w = 0;
@@ -289,7 +290,7 @@ std::optional<SyscallEntry> lookup_syscall(BinaryView* view, Platform* plat, uin
   return std::nullopt;
 }
 
-// Verifies that passthrough SYSCALLS parameters are already in canonical C register order (r0..r3 / x0..x7).
+// Verifies that passthrough SYSCALLS parameters are already in canonical C register order (r0..r7 / x0..x7).
 bool params_in_canonical_c_order(Architecture* arch, const std::vector<FunctionParameter>& params, bool nx64) {
   uint32_t expected_idx = 0;
   for (const auto& p : params) {
@@ -310,9 +311,19 @@ bool params_in_canonical_c_order(Architecture* arch, const std::vector<FunctionP
         expected_idx = 4;
         continue;
       }
+      // 32-bit Horizon SVCs with trailing 64-bit timeout/value in r3:r4 or r4:r5
+      // (e.g. svcWaitForAddress, svcWaitProcessWideKeyAtomic, svcArbitrateAddress).
+      if (expected_idx == 3 && v0.storage == REG_R3 && v1.storage == REG_R4) {
+        expected_idx = 5;
+        continue;
+      }
+      if (expected_idx == 4 && v0.storage == REG_R4 && v1.storage == REG_R5) {
+        expected_idx = 6;
+        continue;
+      }
       return false;
     }
-    if (p.location.components.size() != 1) return false;
+    if (p.location.components.size() != 1 || expected_idx >= 8U) return false;
     const auto& v0 = p.location.components[0].variable;
     if (v0.type != RegisterVariableSourceType) return false;
     const uint32_t expected_reg =

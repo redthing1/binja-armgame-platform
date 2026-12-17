@@ -56,6 +56,7 @@ constexpr uint32_t INTRIN_CP15_GET_DCACHE_LOCK = 0x10032;
 constexpr uint32_t INTRIN_CP15_SET_DCACHE_LOCK = 0x10033;
 constexpr uint32_t INTRIN_CP15_GET_ICACHE_LOCK = 0x10034;
 constexpr uint32_t INTRIN_CP15_SET_ICACHE_LOCK = 0x10035;
+constexpr uint32_t INTRIN_CP15_DCACHE_CLEAN_INV_INDEX = 0x10036;
 
 constexpr uint32_t INTRIN_NX_GET_TLS = 0x10000;   // aarch64 hook
 constexpr uint32_t INTRIN_NX32_GET_TLS = 0x10080; // armv7/thumb2 hook (disjoint from ARM11/ARM9 IDs)

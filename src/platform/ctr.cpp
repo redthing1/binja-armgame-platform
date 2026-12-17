@@ -24,7 +24,7 @@ class CtrPlatform : public Platform {
 
   void AdjustTypeParserInput(Ref<TypeParser> parser, std::vector<std::string>& arguments,
                              std::vector<std::pair<std::string, std::string>>&) override {
-    adjust_clang_target(std::move(parser), arguments, "armv6k-none-eabi");
+    adjust_clang_target(std::move(parser), arguments, "armv6k-none-eabihf");
   }
 };
 
@@ -148,10 +148,7 @@ void register_ctr_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
   add(0x10, "svcSetThreadIdealProcessor", resT,
       {reg_param("thread", handleT, REG_R0), reg_param("processor_id", i32, REG_R1)});
   add(0x11, "svcGetProcessorID", i32, {});
-  add(0x12, "svcRun", resT,
-      {reg_param("process", handleT, REG_R0), reg_param("priority", i32, REG_R1),
-       reg_param("stack_size", u32, REG_R2), reg_param("argc", i32, REG_R3),
-       reg_param("argv", pu32, REG_R4), reg_param("envp", pu32, REG_R5)});
+  add(0x12, "svcRun", resT, {reg_param("process", handleT, REG_R0), reg_param("info", pcvoid, REG_R1)});
   add(0x13, "svcCreateMutex", outHandle, {reg_param("initially_locked", b, REG_R1)});
   add(0x14, "svcReleaseMutex", resT, {reg_param("handle", handleT, REG_R0)});
   add(0x15, "svcCreateSemaphore", outHandle,

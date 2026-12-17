@@ -96,4 +96,11 @@ TEST_CASE("VFPv2 lifting has zero unimplemented instructions and zero D/Q regist
   // vmov.f32 s16, s0 must copy s0, not constant 0x40000000
   CHECK_MSG(llil.find("s16 = s0") != std::string::npos, llil);
   CHECK_MSG(llil.find("0x40000000") == std::string::npos, llil);
+
+  // Fixed-zero bits in VMOV sN<->rT and VMRS/VMSR must reject malformed encodings!
+  for (uint32_t bad : {0xee000a30U, 0xee000a11U, 0xeef1fa30U, 0xeef1fa11U}) {
+    InstructionInfo info;
+    CHECK_MSG(!arm11->GetInstructionInfo(u32_bytes(bad).data(), 0x100000, 4, info),
+              "invalid VFPv2 encoding 0x" << std::hex << bad << " should be rejected");
+  }
 }

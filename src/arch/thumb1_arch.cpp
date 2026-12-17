@@ -23,10 +23,6 @@ namespace armgame {
 
 namespace {
 
-inline uint16_t read_u16le(const uint8_t* p) {
-  return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
-}
-
 inline uint32_t thumb_arch_mask(IsaProfile profile) {
   switch (profile) {
     case IsaProfile::Armv4T: return ARCH_ARMv4T;
@@ -39,7 +35,7 @@ inline uint32_t thumb_arch_mask(IsaProfile profile) {
 bool decode_thumb1(IsaProfile profile, const uint8_t* data, uint64_t addr, size_t maxLen,
                    decomp_result& res, size_t& instrLen) {
   if (maxLen < 2) return false;
-  const uint16_t hw0 = read_u16le(data);
+  const uint16_t hw0 = rd_u16_le(data);
 
   // In Thumb-1 (no Thumb-2), the ONLY valid 32-bit instructions are:
   //   BL  imm: hw0 in 0xF000..0xF7FF, hw1 in 0xF800..0xFFFF (ARMv4T+)
@@ -48,7 +44,7 @@ bool decode_thumb1(IsaProfile profile, const uint8_t* data, uint64_t addr, size_
   if (hw0 >= 0xE800U) {
     if (hw0 < 0xF000U || hw0 > 0xF7FFU) return false;
     if (maxLen < 4) return false;
-    const uint16_t hw1 = read_u16le(data + 2);
+    const uint16_t hw1 = rd_u16_le(data + 2);
     const bool is_bl = (hw1 & 0xF800U) == 0xF800U;
     const bool is_blx = (hw1 & 0xF801U) == 0xE800U;
     if (!is_bl && !(is_blx && profile != IsaProfile::Armv4T)) return false;
@@ -63,7 +59,7 @@ bool decode_thumb1(IsaProfile profile, const uint8_t* data, uint64_t addr, size_
   req.instrSet = INSTRSET_THUMB;
   req.instr_word16 = hw0;
   if (hw0 >= 0xF000U && maxLen >= 4) {
-    req.instr_word32 = (uint32_t(hw0) << 16) | read_u16le(data + 2);
+    req.instr_word32 = (uint32_t(hw0) << 16) | rd_u16_le(data + 2);
   }
   if (thumb_decompose(&req, &res) != STATUS_OK) return false;
   instrLen = res.instrSize / 8U;
@@ -134,7 +130,7 @@ bool Thumb1Architecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, 
   size_t instrLen = 0;
   if (!decode_thumb1(m_profile, data, addr, maxLen, res, instrLen)) return false;
 
-  const uint16_t hw0 = read_u16le(data);
+  const uint16_t hw0 = rd_u16_le(data);
   // Thumb `bx pc` (0x4778) jumps to ARM mode at Align(PC, 4) = (addr + 4) & ~3.
   // Stock thumb2 leaves it unresolved / off by +2 when addr % 4 == 2.
   if (hw0 == 0x4778U) {
@@ -181,9 +177,14 @@ bool Thumb1Architecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t 
   if (!decode_thumb1(m_profile, data, addr, len, res, instrLen)) return false;
   len = instrLen;
 
-  const uint16_t hw0 = read_u16le(data);
+  const uint16_t hw0 = rd_u16_le(data);
   if (hw0 == 0x4778U) {
-    il.AddInstruction(il.Jump(il.ConstPointer(4, (addr + 4ULL) & ~3ULL)));
+    const uint64_t target = (addr + 4ULL) & ~3ULL;
+    if (BNLowLevelILLabel* lbl = il.GetLabelForAddress(m_arm, target)) {
+      il.AddInstruction(il.Goto(*lbl));
+    } else {
+      il.AddInstruction(il.Jump(il.ConstPointer(4, target)));
+    }
     return true;
   }
   // Thumb-1 `mov pc, rM` (0x4687 | (rm<<3)) and `add pc, rM` (0x4487 | (rm<<3)) stay in Thumb mode
@@ -318,31 +319,33 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
       for (size_t i = 0; i < info.branchCount; ++i) {
         const auto bt = info.branchType[i];
         if (bt == CallDestination) {
-          uint64_t call_target = info.branchTarget[i] & ~1ULL;
-          auto hit = helper_map.find(call_target);
-          if (hit == helper_map.end()) {
-            const bool target_is_thumb =
-                info.branchArch[i] ? (info.branchArch[i] == GetObject()) : (loc.arch->GetObject() == GetObject());
-            if (auto resolved = analysis::resolve_veneer(view, info.branchTarget[i] & ~1ULL, target_is_thumb,
-                                                         m_profile == IsaProfile::Armv4T)) {
-              hit = helper_map.find(resolved->target & ~1ULL);
-              if (hit != helper_map.end()) call_target = hit->first;
-            }
-          }
-          if (hit != helper_map.end()) {
-            if (auto tbl = analysis::parse_switch_table(view, this, hit->second, func_start, loc.address)) {
-              analysis::define_switch_table_datavar(view, *tbl);
-              direct_refs[call_target].emplace(loc);
-              std::set<uint64_t> unique_targets(tbl->case_targets.begin(), tbl->case_targets.end());
-              if (tbl->default_target) unique_targets.insert(*tbl->default_target);
-              for (uint64_t t : unique_targets) {
-                direct_refs[t].emplace(loc);
-                ArchAndAddr dst(this, t);
-                block->AddPendingOutgoingEdge(IndirectBranch, t, this);
-                if (seen.insert(dst).second) work.push(dst);
+          if (loc.arch->GetObject() == GetObject()) {
+            uint64_t call_target = info.branchTarget[i] & ~1ULL;
+            auto hit = helper_map.find(call_target);
+            if (hit == helper_map.end()) {
+              const bool target_is_thumb =
+                  info.branchArch[i] ? (info.branchArch[i] == GetObject()) : true;
+              if (auto resolved = analysis::resolve_veneer(view, info.branchTarget[i] & ~1ULL, target_is_thumb,
+                                                           m_profile == IsaProfile::Armv4T, false)) {
+                hit = helper_map.find(resolved->target & ~1ULL);
+                if (hit != helper_map.end()) call_target = hit->first;
               }
-              ends_block = true;
-              continue;
+            }
+            if (hit != helper_map.end()) {
+              if (auto tbl = analysis::parse_switch_table(view, this, hit->second, func_start, loc.address)) {
+                analysis::define_switch_table_datavar(view, *tbl);
+                direct_refs[call_target].emplace(loc);
+                std::set<uint64_t> unique_targets(tbl->case_targets.begin(), tbl->case_targets.end());
+                if (tbl->default_target) unique_targets.insert(*tbl->default_target);
+                for (uint64_t t : unique_targets) {
+                  direct_refs[t].emplace(loc);
+                  ArchAndAddr dst(this, t);
+                  block->AddPendingOutgoingEdge(IndirectBranch, t, this);
+                  if (seen.insert(dst).second) work.push(dst);
+                }
+                ends_block = true;
+                continue;
+              }
             }
           }
 
@@ -416,7 +419,7 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
           ends_block = true;
         } else if (bt == IndirectBranch || bt == UnresolvedBranch || bt == ExceptionBranch) {
           ends_block = true;
-          if (bt == IndirectBranch) {
+          if (bt == IndirectBranch || bt == UnresolvedBranch) {
             Ref<LowLevelILFunction> tmp_il = new LowLevelILFunction(loc.arch, nullptr);
             size_t tmp_len = info.length;
             loc.arch->GetInstructionLowLevelIL(opcode, loc.address, tmp_len, *tmp_il);

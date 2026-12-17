@@ -1,13 +1,16 @@
 #include "analysis/lifted_rewrites.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "analysis/metadata.hpp"
 #include "analysis/switch_helpers.hpp"
 #include "analysis/veneers.hpp"
+#include "arch/aarch64_hook.hpp"
 #include "arch/cp15_intrinsics.hpp"
 #include "armv7.h"
 #include "il.h"
@@ -21,25 +24,37 @@ using namespace armv7;
 
 namespace {
 
-constexpr uint64_t kArm64SysregTpidrroEl0 = 56963ULL;
-
-bool is_exec_addr(BinaryView* view, uint64_t addr) {
-  auto seg = view->GetSegmentAt(addr);
-  return seg && (seg->GetFlags() & SegmentExecutable) != 0;
+bool is_thumb_arch(Architecture* arch) {
+  return arch && arch->GetName().rfind("thumb", 0) == 0;
 }
 
 Ref<Platform> platform_for_mode(Platform* base, bool thumb) {
   if (!base) return nullptr;
-  const std::string name = base->GetName();
-  const bool base_thumb = name.size() >= 6 && name.substr(name.size() - 6) == "-thumb";
-  if (base_thumb == thumb) return base;
-
-  if (thumb) {
-    if (auto p = Platform::GetByName(name + "-thumb")) return p;
-  } else if (base_thumb) {
-    if (auto p = Platform::GetByName(name.substr(0, name.size() - 6))) return p;
+  auto arch = base->GetArchitecture();
+  if (!arch) return base;
+  if (is_thumb_arch(arch) == thumb) return base;
+  uint64_t probe_addr = thumb ? 1ULL : 0ULL;
+  if (auto target_arch = arch->GetAssociatedArchitectureByAddress(probe_addr)) {
+    if (auto rel = base->GetRelatedPlatform(target_arch)) return rel;
   }
   return base;
+}
+
+bool is_llil_terminator(BNLowLevelILOperation op) {
+  switch (op) {
+    case LLIL_JUMP:
+    case LLIL_JUMP_TO:
+    case LLIL_RET:
+    case LLIL_TAILCALL:
+    case LLIL_GOTO:
+    case LLIL_IF:
+    case LLIL_NORET:
+    case LLIL_TRAP:
+    case LLIL_UNDEF:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool match_coproc_get_tls(const LowLevelILInstruction& instr, Architecture* arch,
@@ -82,14 +97,13 @@ bool is_armv4t_thumb_interwork_ret(BinaryView* view, Function* fn, const LowLeve
   if (reg < REG_R0 || reg > REG_R3) return false;
   const uint32_t ridx = reg - REG_R0;
 
-  uint8_t entry_bytes[2];
-  if (view->Read(entry_bytes, fn->GetStart(), 2) != 2) return false;
-  if ((rd_u16_le(entry_bytes) & 0xFF00U) != 0xB500U) return false;
+  uint16_t entry_hw = 0;
+  if (!read_view_u16(view, fn->GetStart(), entry_hw) || (entry_hw & 0xFF00U) != 0xB500U) return false;
 
-  uint8_t epilogue[4];
-  if (view->Read(epilogue, instr.address - 2, 4) != 4) return false;
-  const uint16_t prev_hw = rd_u16_le(epilogue);
-  const uint16_t cur_hw = rd_u16_le(epilogue + 2);
+  uint16_t prev_hw = 0, cur_hw = 0;
+  if (!read_view_u16(view, instr.address - 2, prev_hw) || !read_view_u16(view, instr.address, cur_hw)) {
+    return false;
+  }
   return prev_hw == static_cast<uint16_t>(0xBC00U | (1U << ridx)) &&
          cur_hw == static_cast<uint16_t>(0x4700U | (ridx << 3));
 }
@@ -101,26 +115,49 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
   if (!fn || !view || !llil) return;
 
   auto plat = fn->GetPlatform();
-  auto arch = fn->GetArchitecture();
-  if (!plat || !arch || !is_armgame_platform(plat)) return;
+  auto fn_arch = fn->GetArchitecture();
+  if (!plat || !fn_arch || !is_armgame_platform(plat)) return;
 
   const bool swi_shift = is_gba_platform(plat) || is_nds_platform(plat);
-  const bool is_armv4t = (is_gba_platform(plat) || is_nds7_platform(plat));
-  const bool is_armv4t_thumb = is_armv4t && arch->GetName().rfind("thumb", 0) == 0;
+  const bool is_armv4t = is_gba_platform(plat) || is_nds7_platform(plat);
   const bool is_ctr = is_ctr_platform(plat);
   const bool is_nx64 = is_nx64_platform(plat);
   const bool is_nx32 = is_nx32_platform(plat);
   const bool check_arm_stubs = is_gba_platform(plat) || is_nds_platform(plat) || is_ctr || is_nx32;
 
+  // Per-block architecture lookup so mixed ARM/Thumb functions use exact block ISA.
+  const FunctionArchLookup block_arches(fn);
+
+  // Cache view metadata ONCE per function instead of deserializing per instruction.
+  std::optional<LoaderContext> cached_lctx;
+  std::unordered_map<uint64_t, SwitchHelperInfo> helper_map;
+  if (check_arm_stubs) {
+    cached_lctx = load_loader_context(view);
+    if (!is_nx32) {
+      for (const auto& h : load_switch_helpers(view)) {
+        helper_map[h.address & ~1ULL] = h;
+      }
+    }
+  }
+  auto lookup_helper = [&](uint64_t addr) -> std::optional<SwitchHelperInfo> {
+    auto it = helper_map.find(addr & ~1ULL);
+    if (it != helper_map.end()) return it->second;
+    return std::nullopt;
+  };
+
   bool changed = false;
+  bool appended_trampoline = false;
   const size_t count = llil->GetInstructionCount();
+  const bool last_was_terminator = (count > 0) && is_llil_terminator(llil->GetInstruction(count - 1).operation);
 
   for (size_t i = 0; i < count; ++i) {
     const auto instr = llil->GetInstruction(i);
+    Architecture* arch = is_nx64 ? fn_arch.GetPtr() : block_arches.at(instr.address);
+    const bool block_thumb = !is_nx64 && is_thumb_arch(arch);
     llil->SetCurrentAddress(arch, instr.address);
 
     // 1. GBA / NDS ARM SWI immediate normalization: `swi #0x0B0000` -> `0x0B`.
-    if (swi_shift && instr.operation == LLIL_SET_REG) {
+    if (swi_shift && !block_thumb && instr.operation == LLIL_SET_REG) {
       if (instr.GetDestRegister<LLIL_SET_REG>() == FAKEREG_SYSCALL_INFO) {
         const auto src = instr.GetSourceExpr<LLIL_SET_REG>();
         if (src.operation == LLIL_CONST) {
@@ -153,14 +190,14 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
     }
 
     // 2b. ARMv4T Thumb `-mthumb-interwork` return epilogue (`pop {rK}; bx rK` -> `ret(rK)`).
-    if (is_armv4t_thumb && is_armv4t_thumb_interwork_ret(view, fn, instr)) {
+    if (is_armv4t && block_thumb && is_armv4t_thumb_interwork_ret(view, fn, instr)) {
       const auto dst = instr.GetDestExpr<LLIL_JUMP>();
       llil->ReplaceExpr(instr.exprIndex, llil->Return(dst.exprIndex));
       changed = true;
       continue;
     }
 
-    // 3. Switch helpers, `_call_via_r0..r12`, and ARM<->Thumb / long-branch / PLT veneers.
+    // 3. Switch helpers, `_call_via_r0..r12`, and ARM<->Thumb / long-branch / local PLT veneers.
     if (check_arm_stubs &&
         (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL || instr.operation == LLIL_JUMP)) {
       const auto dest = instr.GetDestExpr();
@@ -170,11 +207,11 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
       const bool target_thumb = call_target_is_thumb(view, arch, instr.address, raw_target);
 
       // 3a. Thumb switch-table helper (direct or via veneer) -> JumpTo.
-      if (instr.operation == LLIL_CALL && arch->GetName().rfind("thumb", 0) == 0 && !is_nx32) {
-        auto helper = find_switch_helper(view, target);
+      if (instr.operation == LLIL_CALL && block_thumb && !is_nx32 && !helper_map.empty()) {
+        auto helper = lookup_helper(target);
         if (!helper) {
-          if (auto resolved = resolve_veneer(view, target, target_thumb, is_armv4t)) {
-            helper = find_switch_helper(view, resolved->target);
+          if (auto resolved = resolve_veneer(view, target, target_thumb, is_armv4t, false)) {
+            helper = lookup_helper(resolved->target);
           }
         }
         if (helper) {
@@ -194,6 +231,11 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
               BNLowLevelILLabel* def_lbl =
                   tbl->default_target ? llil->GetLabelForAddress(arch, *tbl->default_target) : nullptr;
               if (def_lbl) {
+                // Prevent fallthrough from a non-terminating final instruction into appended JumpTo blocks.
+                if (!appended_trampoline && !last_was_terminator && i + 1 < count) {
+                  llil->AddInstruction(llil->Undefined());
+                }
+                appended_trampoline = true;
                 LowLevelILLabel sw_lbl;
                 llil->MarkLabel(sw_lbl);
                 llil->AddInstruction(llil->JumpTo(llil->Register(4, idx_reg_id), case_labels));
@@ -210,17 +252,21 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
         }
       }
 
-      // 3b. Live-byte `_call_via_r0..r12` -> `call(rN)` / `jump(rN)`.
-      if (auto reg = match_call_via(view, target, target_thumb)) {
-        llil->ReplaceExpr(dest.exprIndex, llil->Register(4, REG_R0 + *reg));
+      // 3b. Live-byte `_call_via_r0..r12` -> `call(rN)` / `tailcall(rN)`.
+      if (auto reg = match_call_via(view, target, target_thumb, cached_lctx ? &*cached_lctx : nullptr)) {
+        if (instr.operation == LLIL_JUMP) {
+          llil->ReplaceExpr(instr.exprIndex, llil->TailCall(llil->Register(4, REG_R0 + *reg)));
+        } else {
+          llil->ReplaceExpr(dest.exprIndex, llil->Register(4, REG_R0 + *reg));
+        }
         changed = true;
         continue;
       }
 
-      // 3c. Live-byte ARM<->Thumb, long-branch, and ARM EABI PLT veneers -> direct target.
-      if (auto resolved = resolve_veneer(view, target, target_thumb, is_armv4t)) {
+      // 3c. Live-byte ARM<->Thumb, long-branch, and local executable PLT veneers -> direct target.
+      if (auto resolved = resolve_veneer(view, target, target_thumb, is_armv4t, true)) {
         llil->ReplaceExpr(dest.exprIndex, llil->ConstPointer(4, resolved->target));
-        if (is_exec_addr(view, resolved->target)) {
+        if (view->IsOffsetExecutable(resolved->target)) {
           if (auto target_plat = platform_for_mode(plat, resolved->target_thumb)) {
             if (!view->GetAnalysisFunction(target_plat, resolved->target)) {
               view->AddFunctionForAnalysis(target_plat, resolved->target);
@@ -232,15 +278,16 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
       }
     }
 
-    // 4. AArch64 Switch PLT veneers (classic, -z now, BTI-prefixed) & LLD range-extension thunks.
+    // 4. AArch64 LLD range-extension thunks & local/cross-NSO executable PLT stubs.
+    //    External imports (GOT -> `.extern`) are NEVER rewritten: callers keep targeting the PLT stub.
     if (is_nx64 &&
         (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL || instr.operation == LLIL_JUMP)) {
       const auto dest = instr.GetDestExpr();
       if (dest.operation != LLIL_CONST_PTR && dest.operation != LLIL_CONST) continue;
       const uint64_t target = static_cast<uint64_t>(dest.GetConstant());
-      if (auto resolved = resolve_aarch64_plt_veneer(view, target)) {
+      if (auto resolved = resolve_aarch64_plt_veneer(view, target, true)) {
         llil->ReplaceExpr(dest.exprIndex, llil->ConstPointer(8, *resolved));
-        if (is_exec_addr(view, *resolved) && !view->GetAnalysisFunction(plat, *resolved)) {
+        if (view->IsOffsetExecutable(*resolved) && !view->GetAnalysisFunction(plat, *resolved)) {
           view->AddFunctionForAnalysis(plat, *resolved);
         }
         changed = true;

@@ -27,7 +27,8 @@ constexpr uint64_t kGbaEwramSize = 0x00040000ULL;
 
 class GbaView : public BinaryView {
  public:
-  explicit GbaView(BinaryView* data) : BinaryView(kGbaViewName, data->GetFile(), data) {}
+  GbaView(BinaryView* data, bool parse_only)
+      : BinaryView(kGbaViewName, data->GetFile(), data), m_parse_only(parse_only) {}
 
   bool Init() override {
     auto raw = GetParentView();
@@ -49,15 +50,10 @@ class GbaView : public BinaryView {
     SetDefaultArchitecture(arm_plat->GetArchitecture());
     SetDefaultPlatform(arm_plat);
 
-    // Resolve cart vs multiboot mode (persisted metadata on .bndb reopen, else load setting).
+    // Always read persisted GetLoadSettings (BN persists load settings across `.bndb` reopen,
+    // whereas QueryMetadata is not populated until after Init() completes).
     bool use_multiboot = hdr.is_multiboot;
-    const bool reopen = is_bndb_reopen(this);
-    if (reopen) {
-      if (auto saved = query_string_metadata(this, "gba.mode")) {
-        if (*saved == "cart") use_multiboot = false;
-        else if (*saved == "multiboot" && total_len <= kGbaEwramSize) use_multiboot = true;
-      }
-    } else if (auto settings = GetLoadSettings(kGbaViewName)) {
+    if (auto settings = GetLoadSettings(kGbaViewName)) {
       if (settings->Contains("loader.gba.mode")) {
         const std::string mode = settings->Get<std::string>("loader.gba.mode", this);
         if (mode == "cart") use_multiboot = false;
@@ -66,14 +62,22 @@ class GbaView : public BinaryView {
     }
 
     const uint64_t mapped_len = std::min<uint64_t>(total_len, use_multiboot ? kGbaEwramSize : kGbaRomMax);
-    uint32_t entry_va = use_multiboot ? 0x02000000U : 0x08000000U;
-    if (use_multiboot && probe.GetLength() >= 0xC4 &&
-        rd_u32_le(static_cast<const uint8_t*>(probe.GetData()) + 0xC0) != 0U) {
-      entry_va = 0x020000C0U;
+    if (use_multiboot == hdr.is_multiboot) {
+      m_entry_point = hdr.entry_point;
+    } else if (use_multiboot && probe.GetLength() >= 0xC4 &&
+               rd_u32_le(static_cast<const uint8_t*>(probe.GetData()) + 0xC0) != 0U) {
+      m_entry_point = 0x020000C0ULL;
+    } else {
+      m_entry_point = use_multiboot ? 0x02000000ULL : 0x08000000ULL;
     }
-    m_entry_point = entry_va;
+    SetOriginalImageBase(use_multiboot ? 0x02000000ULL : 0x08000000ULL);
+
+    if (m_parse_only) return true;
+
+    const bool reopen = is_bndb_reopen(this);
 
     // 1. Always rebuild auto-segments and auto-sections (required across .bndb reopen).
+    BeginBulkAddSegments();
     AddAutoSegment(0x00000000ULL, 0x4000ULL, 0, 0, SegmentReadable | SegmentExecutable);
     AddAutoSection(".bios", 0x00000000ULL, 0x4000ULL, ReadOnlyCodeSectionSemantics);
 
@@ -89,7 +93,7 @@ class GbaView : public BinaryView {
         const uint64_t body_len = mapped_len - 0xC0ULL;
         AddAutoSegment(0x020000C0ULL, body_len, 0xC0ULL, body_len,
                        SegmentReadable | SegmentWritable | SegmentExecutable);
-        AddAutoSection(".mb.rom", 0x020000C0ULL, body_len, ReadOnlyCodeSectionSemantics);
+        AddAutoSection(".mb.rom", 0x020000C0ULL, body_len, DefaultSectionSemantics);
         code_ranges.emplace_back(0x020000C0ULL, 0x020000C0ULL + body_len);
       }
       if (mapped_len < kGbaEwramSize) {
@@ -144,9 +148,11 @@ class GbaView : public BinaryView {
 
     AddAutoSegment(0x0E000000ULL, 0x10000ULL, 0, 0, SegmentReadable | SegmentWritable);
     AddAutoSection(".sram", 0x0E000000ULL, 0x10000ULL, ReadWriteDataSectionSemantics);
+    EndBulkAddSegments();
 
     // 2. Symbols, DataVars, entry point, comments, and metadata strictly guarded on .bndb reopen.
     if (!reopen) {
+      BulkSymbolModification bulk_syms(this);
       armgame::platform::define_gba_types(this);
       define_mmio_regs(this, armgame::data::gba_mmio_regs());
 
@@ -185,7 +191,7 @@ class GbaView : public BinaryView {
       StoreMetadata("gba.mode", new Metadata(std::string(use_multiboot ? "multiboot" : "cart")),
                     MetadataStorePersistent);
 
-      store_armgame_context(this, "gba", "soft", code_ranges, {0x03007FFCULL, 0x03FFFFFCULL});
+      store_armgame_context(this, "gba", code_ranges, {0x03007FFCULL, 0x03FFFFFCULL});
     }
 
     armgame::analysis::ensure_edit_notification(this);
@@ -198,6 +204,7 @@ class GbaView : public BinaryView {
   uint64_t PerformGetEntryPoint() const override { return m_entry_point; }
 
  private:
+  bool m_parse_only = false;
   uint64_t m_entry_point = 0x08000000ULL;
 };
 
@@ -205,8 +212,8 @@ class GbaViewType : public BinaryViewType {
  public:
   GbaViewType() : BinaryViewType(kGbaViewName, "GBA ROM") {}
 
-  Ref<BinaryView> Create(BinaryView* data) override { return new GbaView(data); }
-  Ref<BinaryView> Parse(BinaryView* data) override { return new GbaView(data); }
+  Ref<BinaryView> Create(BinaryView* data) override { return new GbaView(data, false); }
+  Ref<BinaryView> Parse(BinaryView* data) override { return new GbaView(data, true); }
 
   bool IsTypeValidForData(BinaryView* data) override {
     if (!data) return false;

@@ -174,7 +174,7 @@ TEST_CASE("Switch LZ4 block and KIP1 BLZ12 decompressors handle overlapping RLE 
   CHECK_MSG(!parse_kip1(kip.data(), kip.size(), bad_kip), "hostile KIP1 huge dsz must be rejected");
 }
 
-TEST_CASE("Switch loader regressions: DT_RELR, DT zero guard, chained LNY0+LNY1, SAC 3-bit len, NRO aligned header, AArch32 trailing NPDM + .ARM.exidx, malformed bounds") {
+TEST_CASE("Switch dynamic linker handles DT_RELR, DT_INIT=0, chained LNY0+LNY1, SAC 3-bit len, NRO aligned header, AArch32 trailing NPDM + .ARM.exidx, and malformed bounds") {
   // 1. NPDM SAC bit-7 is_host flag masked with 0x07 (0x86 -> len 7 = "fsp-srv", NOT len 7 with bit3!)
   std::vector<uint8_t> npdm32(0x100, 0);
   std::memcpy(npdm32.data(), "META", 4);
@@ -330,6 +330,24 @@ TEST_CASE("Switch loader regressions: DT_RELR, DT zero guard, chained LNY0+LNY1,
   auto nx32t = Platform::GetByName("nx-aarch32-thumb");
   CHECK_MSG(bv32->GetAnalysisFunction(nx32t, 0x00100032ULL) != nullptr,
             "AArch32 .ARM.exidx halfword-aligned function must seed on nx-aarch32-thumb");
+
+  // Explicit header arch override (bit 1 = explicit_arch) must NOT be clobbered by NPDM!
+  auto nx64_forced = nx32;
+  wr_u32_le(nx64_forced.data() + 0x0C, 2U); // explicit_arch=1, is_aarch32=0 -> nx-aarch64 despite 32-bit NPDM
+  auto bv_forced64 = nx_vt->Create(new BinaryData(new FileMetadata(), nx64_forced.data(), nx64_forced.size()));
+  REQUIRE(bv_forced64 && bv_forced64->Init());
+  CHECK_MSG(bv_forced64->GetDefaultPlatform()->GetName() == "nx-aarch64",
+            "explicit_arch=1 + is_aarch32=0 must override 32-bit NPDM, got "
+                << bv_forced64->GetDefaultPlatform()->GetName());
+
+  auto nx32_forced = nx32;
+  nx32_forced[p32_npdm + 0x0C] = 0x01; // 64-bit NPDM
+  wr_u32_le(nx32_forced.data() + 0x0C, 3U); // explicit_arch=1, is_aarch32=1 -> nx-aarch32 despite 64-bit NPDM
+  auto bv_forced32 = nx_vt->Create(new BinaryData(new FileMetadata(), nx32_forced.data(), nx32_forced.size()));
+  REQUIRE(bv_forced32 && bv_forced32->Init());
+  CHECK_MSG(bv_forced32->GetDefaultPlatform()->GetName() == "nx-aarch32",
+            "explicit_arch=1 + is_aarch32=1 must override 64-bit NPDM, got "
+                << bv_forced32->GetDefaultPlatform()->GetName());
 }
 
 TEST_CASE("Switch NXEXE v2 multi-NSO rtld cross-links main PLT into sdk, runs eh_frame_hdr discovery, and roundtrips bndb") {
@@ -420,8 +438,16 @@ TEST_CASE("Switch NXEXE v2 multi-NSO rtld cross-links main PLT into sdk, runs eh
   auto sdk_sym = bv->GetSymbolByAddress(sdk_sec->GetStart() + 0x20ULL);
   CHECK_MSG(sdk_sym && sdk_sym->GetFullName().find("MountRomImpl") != std::string::npos,
             "expected demangled nn::fs::MountRomImpl in sdk.text");
-  CHECK_MSG(bv->GetSymbolsOfType(ImportedFunctionSymbol).size() == 1U,
-            "expected single ImportedFunctionSymbol in multi-NSO cross-linked view");
+  // Cross-NSO GOT/PLT resolving to in-image sdk::MountRomImpl is NOT an external import,
+  // and its PLT stub in main.text receives a distinct `j_` thunk name.
+  CHECK_MSG(bv->GetSymbolsOfType(ImportedFunctionSymbol).empty(),
+            "in-image cross-NSO PLT must not create false ImportedFunctionSymbol");
+  CHECK_MSG(bv->GetSymbolsOfType(ImportAddressSymbol).empty(),
+            "in-image cross-NSO GOT must not create false ImportAddressSymbol");
+  auto plt_sym = bv->GetSymbolByAddress(0x71000000A0ULL);
+  CHECK_MSG(plt_sym && plt_sym->GetRawName() == "j__ZN2nn2fs12MountRomImplEv",
+            "expected distinct j_ thunk name on cross-NSO PLT stub, got "
+                << (plt_sym ? plt_sym->GetRawName() : "<none>"));
 
   // Verify NPDM metadata persisted!
   auto npdm_md = bv->QueryMetadata("nx.npdm");
@@ -443,8 +469,8 @@ TEST_CASE("Switch NXEXE v2 multi-NSO rtld cross-links main PLT into sdk, runs eh
   std::filesystem::remove(tmp_path);
 }
 
-TEST_CASE("P0 regressions: nx64 svcSendSyncRequest x0 width, aapcs-vfp Rule C.4, VFPv2 FPSCR separation, and NX R_VALUE & TIPC") {
-  // 1. P0 #1/#2: nx-aarch64 svcSendSyncRequest binds x0 (NOT w0), showing handle arg cleanly in HLIL!
+TEST_CASE("nx64 svcSendSyncRequest x0 width, aapcs-vfp Rule C.4, and VFPv2 FPSCR separation") {
+  // 1. nx-aarch64 svcSendSyncRequest binds x0 (not w0), showing handle argument cleanly in HLIL.
   auto nx64 = Platform::GetByName("nx-aarch64");
   REQUIRE(nx64 != nullptr);
   std::vector<uint8_t> scode;
@@ -457,7 +483,7 @@ TEST_CASE("P0 regressions: nx64 svcSendSyncRequest x0 width, aapcs-vfp Rule C.4,
   CHECK_MSG(sh.find("svcSendSyncRequest") != std::string::npos && sh.find("0x1234") != std::string::npos,
             "expected nx64 svcSendSyncRequest to bind x0 argument 0x1234, got:\n" << sh);
 
-  // 2. P0 #6: aapcs-vfp Rule C.4 — integer args STILL allocate into r0..r3 after 17 floats spill to stack!
+  // 2. aapcs-vfp Rule C.4: integer args still allocate into r0..r3 after 17 floats spill to stack.
   auto ctr_arm = Platform::GetByName("ctr-arm11");
   REQUIRE(ctr_arm != nullptr);
   auto cc = ctr_arm->GetDefaultCallingConvention();
@@ -471,8 +497,8 @@ TEST_CASE("P0 regressions: nx64 svcSendSyncRequest x0 width, aapcs-vfp Rule C.4,
   CHECK_MSG(layout.parameters[17].components[0].variable.type == RegisterVariableSourceType,
             "Rule C.4 violation: integer arg after float spill must still use r0!");
 
-  // 3. P1 VFPv2 FPSCR separation: intervening `subs r0, r0, #1` between `vcmp` and `vmrs apsr_nzcv, fpscr`
-  //    MUST NOT clobber the floating-point comparison!
+  // 3. VFPv2 FPSCR separation: intervening `subs r0, r0, #1` between `vcmp` and `vmrs apsr_nzcv, fpscr`
+  //    must not clobber the floating-point comparison.
   std::vector<uint8_t> vcode;
   // vcmp.f32 s0, s1 (EEB40A60); subs r0, r0, #1 (E2500001); vmrs apsr_nzcv, fpscr (EEF1FA10);
   // movgt r0, #1 (C3A00001); movle r0, #0 (D3A00000); bx lr (E12FFF1E)
@@ -666,18 +692,487 @@ TEST_CASE("Switch NSO0 GOT/PLT has no duplicate @got ImportedFunctionSymbols and
             "expected &_ZTV + 0x10 strictly before following .extern symbols");
   CHECK_MSG(bv->GetSymbolByAddress(rtti_ptr) == nullptr,
             "expected no colliding .extern symbol at &_ZTV + 0x10");
-  CHECK_MSG(bv->GetDataReferences(foo_sym->GetAddress()).empty() &&
-                bv->GetDataReferences(bar_sym->GetAddress()).empty(),
-            "expected zero spurious data xrefs to unrelated .extern symbols");
-  DataVariable ztv_dv;
-  CHECK_MSG(bv->GetDataVariableAtAddress(rtti_ptr, ztv_dv) && ztv_dv.address == ztv_sym->GetAddress(),
-            "expected DataVariable at &_ZTV + 0x10 to resolve back to _ZTV start");
+  // Data refs to ext_foo / ext_bar may only come from their own real reloc sites (+0x2308 / +0x2310),
+  // NEVER spuriously from &_ZTV + 0x10 at 0x7100002300!
+  for (uint64_t ref : bv->GetDataReferences(foo_sym->GetAddress())) {
+    CHECK_MSG(ref != 0x7100002300ULL, "spurious RTTI ref from 0x7100002300 to ext_foo");
+    CHECK_MSG(ref == 0x7100002308ULL, "unexpected data ref to ext_foo from " << std::hex << ref);
+  }
+  for (uint64_t ref : bv->GetDataReferences(bar_sym->GetAddress())) {
+    CHECK_MSG(ref != 0x7100002300ULL, "spurious RTTI ref from 0x7100002300 to ext_bar");
+    CHECK_MSG(ref == 0x7100002310ULL, "unexpected data ref to ext_bar from " << std::hex << ref);
+  }
+  DataVariable ztv_dv, foo_dv;
+  CHECK_MSG(bv->GetDataVariableAtAddress(rtti_ptr, ztv_dv) && ztv_dv.address == ztv_sym->GetAddress() &&
+                ztv_dv.type.GetValue() && ztv_dv.type.GetValue()->GetClass() == StructureTypeClass,
+            "expected non-array StructureType DataVariable at &_ZTV + 0x10 resolving back to _ZTV start");
+  CHECK_MSG(bv->GetDataVariableAtAddress(foo_sym->GetAddress(), foo_dv) && foo_dv.type.GetValue() &&
+                foo_dv.type.GetValue()->GetClass() == VoidTypeClass,
+            "expected VoidType DataVariable on untyped single-slot .extern symbol");
 
   REQUIRE(bv->Read(ptr_buf, 0x7100002318ULL, 8) == 8);
   const uint64_t tbl_ptr = rd_u64_le(ptr_buf);
   CHECK_MSG(tbl_ptr == tbl_sym->GetAddress() + 0x28ULL, "expected table pointer == &ext_table + 0x28");
   CHECK_MSG(tbl_ptr < tail_sym->GetAddress(), "expected &ext_table + 0x28 strictly before ext_tail");
   CHECK_MSG(bv->GetSymbolByAddress(tbl_ptr) == nullptr, "expected no colliding symbol at &ext_table + 0x28");
+}
+
+TEST_CASE("Switch NSO0 external PLT preserves tailcalls, honors user prototypes/noreturn/renames, and survives bndb reopen") {
+  std::vector<uint8_t> flat(0x3000, 0);
+  put32(flat, 0x00, {0x14000008U, 0x200U}); // b +0x20; mod0_off = 0x200
+
+  // +0x20: tailcall_memmove: mov x1, x2; mov x2, x3; b +0x100 (memmove)
+  put32(flat, 0x20, {0xAA0203E1U, 0xAA0303E2U, 0x14000036U});
+  // +0x40: tailcall_lock: ldr x8, [x0, #0x18]; ldr x0, [x8, #0x18]; b +0x110 (pthread_mutex_lock)
+  put32(flat, 0x40, {0xF9400C08U, 0xF9400D00U, 0x14000032U});
+  // +0x60: call_stop_audio: stp x29, x30, [sp, #-16]!; add x0, x0, #0xea8; bl +0x120; mov w0, #1; ldp ...; ret
+  put32(flat, 0x60, {0xA9BF7BFDU, 0x913AA000U, 0x9400002EU, 0x52800020U, 0xA8C17BFDU, 0xD65F03C0U});
+
+  // External PLT stubs -> GOT @ +0x2200, +0x2208, +0x2210
+  put32(flat, 0x100, {0xD0000010U, 0xF9410211U, 0x91080210U, 0xD61F0220U});
+  put32(flat, 0x110, {0xD0000010U, 0xF9410611U, 0x91082210U, 0xD61F0220U});
+  put32(flat, 0x120, {0xD0000010U, 0xF9410A11U, 0x91084210U, 0xD61F0220U});
+
+  // MOD0 @ +0x200 with LNY1 (.data.rel.ro @ +0x2000..+0x2280)
+  std::memcpy(flat.data() + 0x200, "MOD0", 4);
+  wr_u32_le(flat.data() + 0x204, 0x2000 - 0x200);
+  wr_u32_le(flat.data() + 0x208, 0x3000 - 0x200);
+  wr_u32_le(flat.data() + 0x20C, 0x3000 - 0x200);
+  std::memcpy(flat.data() + 0x21C, "LNY1", 4);
+  wr_u32_le(flat.data() + 0x220, 0x2000 - 0x200);
+  wr_u32_le(flat.data() + 0x224, 0x2280 - 0x200);
+
+  const std::vector<std::string> syms = {
+      "memmove",
+      "pthread_mutex_lock",
+      "_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE",
+      "_ZTVN10__cxxabiv117__class_type_infoE",
+      "__cxa_pure_virtual",
+  };
+  std::vector<uint32_t> noffs;
+  size_t spos = 1;
+  flat[0x1000] = 0;
+  for (const auto& s : syms) {
+    noffs.push_back(static_cast<uint32_t>(spos));
+    std::memcpy(flat.data() + 0x1000 + spos, s.c_str(), s.size() + 1);
+    spos += s.size() + 1;
+  }
+  for (size_t i = 0; i < syms.size(); ++i) {
+    uint8_t* sp = flat.data() + 0x1200 + (i + 1) * 24U;
+    wr_u32_le(sp + 0, noffs[i]);
+    sp[4] = static_cast<uint8_t>((1U << 4) | (i < 3 || i == 4 ? 2U : 1U));
+    wr_u16_le(sp + 6, 0);
+  }
+  wr_u32_le(flat.data() + 0x1400, 1);
+  wr_u32_le(flat.data() + 0x1404, static_cast<uint32_t>(syms.size() + 1));
+
+  auto write_rela = [&](size_t off, uint64_t r_off, uint32_t sidx, uint32_t rtype, int64_t add) {
+    uint8_t* rp = flat.data() + off;
+    wr_u64_le(rp + 0, r_off);
+    wr_u64_le(rp + 8, (static_cast<uint64_t>(sidx) << 32) | rtype);
+    wr_u64_le(rp + 16, static_cast<uint64_t>(add));
+  };
+  write_rela(0x1500 + 0 * 24, 0x2300ULL, 4, 257U, 0x10); // _ZTV + 0x10
+  write_rela(0x1500 + 1 * 24, 0x2308ULL, 5, 257U, 0);    // __cxa_pure_virtual
+  write_rela(0x1600 + 0 * 24, 0x2200ULL, 1, 1026U, 0);   // memmove
+  write_rela(0x1600 + 1 * 24, 0x2208ULL, 2, 1026U, 0);   // pthread_mutex_lock
+  write_rela(0x1600 + 2 * 24, 0x2210ULL, 3, 1026U, 0);   // StopAudioOut
+
+  size_t dpos = 0x2000;
+  auto push_dyn = [&](uint64_t tag, uint64_t val) {
+    wr_u64_le(flat.data() + dpos, tag);
+    wr_u64_le(flat.data() + dpos + 8, val);
+    dpos += 16;
+  };
+  push_dyn(4, 0x1400);
+  push_dyn(5, 0x1000);
+  push_dyn(10, 0x200);
+  push_dyn(6, 0x1200);
+  push_dyn(11, 24);
+  push_dyn(7, 0x1500);
+  push_dyn(8, 2 * 24);
+  push_dyn(9, 24);
+  push_dyn(3, 0x2200);
+  push_dyn(23, 0x1600);
+  push_dyn(2, 3 * 24);
+  push_dyn(20, 7);
+  push_dyn(0, 0);
+
+  std::vector<uint8_t> nso(0x100 + flat.size(), 0);
+  std::memcpy(nso.data(), "NSO0", 4);
+  wr_u32_le(nso.data() + 0x10, 0x100);  wr_u32_le(nso.data() + 0x14, 0x0000); wr_u32_le(nso.data() + 0x18, 0x1000);
+  wr_u32_le(nso.data() + 0x20, 0x1100); wr_u32_le(nso.data() + 0x24, 0x1000); wr_u32_le(nso.data() + 0x28, 0x1000);
+  wr_u32_le(nso.data() + 0x30, 0x2100); wr_u32_le(nso.data() + 0x34, 0x2000); wr_u32_le(nso.data() + 0x38, 0x1000);
+  wr_u32_le(nso.data() + 0x60, 0x1000);
+  wr_u32_le(nso.data() + 0x64, 0x1000);
+  wr_u32_le(nso.data() + 0x68, 0x1000);
+  std::memcpy(nso.data() + 0x100, flat.data(), flat.size());
+
+  auto vt = BinaryViewType::GetByName("Switch NSO0");
+  REQUIRE(vt != nullptr);
+  auto bv = vt->Create(new BinaryData(new FileMetadata(), nso.data(), nso.size()));
+  REQUIRE(bv && bv->Init());
+  auto nx64 = Platform::GetByName("nx-aarch64");
+  REQUIRE(nx64 != nullptr);
+  bv->AddFunctionForAnalysis(nx64, 0x7100000020ULL);
+  bv->AddFunctionForAnalysis(nx64, 0x7100000040ULL);
+  bv->AddFunctionForAnalysis(nx64, 0x7100000060ULL);
+  bv->UpdateAnalysisAndWait();
+
+  // 1. Verify section carving (.got, .data.rel.ro, .data non-overlapping with proper semantics).
+  auto got_sec = bv->GetSectionByName(".got");
+  auto relro_sec = bv->GetSectionByName(".data.rel.ro");
+  auto data_sec = bv->GetSectionByName(".data");
+  REQUIRE(got_sec && relro_sec && data_sec);
+  CHECK(got_sec->GetSemantics() == ReadOnlyDataSectionSemantics);
+  CHECK(relro_sec->GetSemantics() == ReadOnlyDataSectionSemantics);
+  CHECK(data_sec->GetStart() >= 0x7100002280ULL);
+
+  // 2. Verify external symbol counts & NO LLIL calls/jumps into .extern!
+  auto ext_sec = bv->GetSectionByName(".extern");
+  REQUIRE(ext_sec != nullptr);
+  CHECK_MSG(bv->GetSymbolsOfType(ExternalSymbol).size() == 5U,
+            "expected 5 ExternalSymbols, got " << bv->GetSymbolsOfType(ExternalSymbol).size());
+  CHECK_MSG(bv->GetSymbolsOfType(ImportAddressSymbol).size() == 3U, "expected 3 ImportAddressSymbols");
+  CHECK_MSG(bv->GetSymbolsOfType(ImportedFunctionSymbol).size() == 3U, "expected 3 ImportedFunctionSymbols");
+
+  auto f_memmove = bv->GetAnalysisFunction(nx64, 0x7100000020ULL);
+  auto f_lock = bv->GetAnalysisFunction(nx64, 0x7100000040ULL);
+  auto f_audio = bv->GetAnalysisFunction(nx64, 0x7100000060ULL);
+  REQUIRE(f_memmove && f_lock && f_audio);
+
+  const std::string h_memmove_0 = dump_hlil(f_memmove);
+  const std::string h_lock_0 = dump_hlil(f_lock);
+  CHECK_MSG(h_memmove_0.find("memmove") != std::string::npos && h_memmove_0.find("jump(") == std::string::npos,
+            "external PLT tailcall memmove degraded to jump:\n" << h_memmove_0);
+  CHECK_MSG(h_lock_0.find("pthread_mutex_lock") != std::string::npos && h_lock_0.find("jump(") == std::string::npos &&
+                h_lock_0.find("0x18") != std::string::npos,
+            "external PLT tailcall pthread_mutex_lock degraded or DCE'd arg:\n" << h_lock_0);
+
+  // 3. First verify unmodified .bndb save & reopen preserves exact External/ImportAddress/ImportedFunction counts!
+  const std::string tmp_clean =
+      (std::filesystem::temp_directory_path() / "armgame_test_nx_extern_reopen_clean.bndb").string();
+  std::filesystem::remove(tmp_clean);
+  REQUIRE(bv->CreateDatabase(tmp_clean));
+  {
+    auto rclean = Load(tmp_clean, true);
+    REQUIRE(rclean != nullptr);
+    rclean->UpdateAnalysisAndWait();
+    CHECK_MSG(rclean->GetSymbolsOfType(ExternalSymbol).size() == 5U,
+              "unmodified reopen ExternalSymbol count mismatch, got "
+                  << rclean->GetSymbolsOfType(ExternalSymbol).size());
+    CHECK_MSG(rclean->GetSymbolsOfType(ImportAddressSymbol).size() == 3U,
+              "unmodified reopen ImportAddressSymbol count mismatch");
+    CHECK_MSG(rclean->GetSymbolsOfType(ImportedFunctionSymbol).size() == 3U,
+              "unmodified reopen ImportedFunctionSymbol count mismatch");
+    rclean->GetFile()->Close();
+  }
+  std::filesystem::remove(tmp_clean);
+
+  // 4. User prototype, can_return=false, and user rename on PLT stubs MUST propagate to callers!
+  auto plt_memmove = bv->GetAnalysisFunction(nx64, 0x7100000100ULL);
+  auto plt_audio = bv->GetAnalysisFunction(nx64, 0x7100000120ULL);
+  REQUIRE(plt_memmove && plt_audio);
+  auto vp = Type::PointerType(8, Type::VoidType());
+  auto cc64 = nx64->GetDefaultCallingConvention();
+  plt_audio->SetUserType(Type::FunctionType(Type::VoidType(), cc64, {{"audio_out", vp}}));
+  plt_audio->SetCanReturn(false);
+  bv->DefineUserSymbol(new Symbol(ImportedFunctionSymbol, "my_memmove", 0x7100000100ULL));
+
+  // Also test user rename on an .extern symbol survives reopen (user symbol takes precedence at address)!
+  auto pure_sym = bv->GetSymbolByRawName("__cxa_pure_virtual");
+  REQUIRE(pure_sym != nullptr);
+  const uint64_t pure_addr = pure_sym->GetAddress();
+  bv->DefineUserSymbol(new Symbol(ExternalSymbol, "user_pure_virt", pure_addr));
+
+  auto ztv_sym = bv->GetSymbolByRawName("_ZTVN10__cxxabiv117__class_type_infoE");
+  REQUIRE(ztv_sym != nullptr);
+  const uint64_t ztv_addr = ztv_sym->GetAddress();
+
+  bv->UpdateAnalysisAndWait();
+  const size_t ext_count_with_user = bv->GetSymbolsOfType(ExternalSymbol).size();
+  const size_t imp_count_with_user = bv->GetSymbolsOfType(ImportedFunctionSymbol).size();
+  const std::string h_memmove_1 = dump_hlil(f_memmove);
+  const std::string h_audio_1 = dump_hlil(f_audio);
+  CHECK_MSG(h_memmove_1.find("my_memmove") != std::string::npos,
+            "user rename on PLT stub did not propagate:\n" << h_memmove_1);
+  CHECK_MSG(h_audio_1.find("StopAudioOut(arg1 + 0xea8)") != std::string::npos,
+            "1-arg user prototype on PLT stub did not suppress phantom arg2:\n" << h_audio_1);
+  CHECK_MSG(h_audio_1.find("return 1") == std::string::npos,
+            "can_return=false on PLT stub did not eliminate dead post-call return 1:\n" << h_audio_1);
+
+  // 5. .bndb save & reopen MUST preserve ALL .extern ExternalSymbols, user renames, and clean PLT HLIL!
+  const std::string tmp_path =
+      (std::filesystem::temp_directory_path() / "armgame_test_nx_extern_reopen.bndb").string();
+  std::filesystem::remove(tmp_path);
+  REQUIRE(bv->CreateDatabase(tmp_path));
+  bv->GetFile()->Close();
+
+  auto rbv = Load(tmp_path, true);
+  REQUIRE(rbv != nullptr);
+  rbv->UpdateAnalysisAndWait();
+
+  CHECK_MSG(rbv->GetSymbolsOfType(ExternalSymbol).size() == ext_count_with_user,
+            "ExternalSymbol count changed on reopen! expected " << ext_count_with_user << ", got "
+                                                                << rbv->GetSymbolsOfType(ExternalSymbol).size());
+  CHECK_MSG(rbv->GetSymbolsOfType(ImportAddressSymbol).size() == 3U, "ImportAddressSymbols changed on reopen");
+  CHECK_MSG(rbv->GetSymbolsOfType(ImportedFunctionSymbol).size() == imp_count_with_user,
+            "ImportedFunctionSymbol count changed on reopen! expected "
+                << imp_count_with_user << ", got " << rbv->GetSymbolsOfType(ImportedFunctionSymbol).size());
+  auto rztv = rbv->GetSymbolByAddress(ztv_addr);
+  CHECK_MSG(rztv && rztv->GetType() == ExternalSymbol &&
+                rztv->GetRawName() == "_ZTVN10__cxxabiv117__class_type_infoE",
+            "reopened _ZTV ExternalSymbol missing at " << std::hex << ztv_addr);
+  auto rpure = rbv->GetSymbolByAddress(pure_addr);
+  CHECK_MSG(rpure && rpure->GetShortName() == "user_pure_virt",
+            "reopened user rename on .extern lost");
+
+  const std::string rh_lock = dump_hlil(rbv->GetAnalysisFunction(nx64, 0x7100000040ULL));
+  const std::string rh_audio = dump_hlil(rbv->GetAnalysisFunction(nx64, 0x7100000060ULL));
+  const std::string rh_memmove = dump_hlil(rbv->GetAnalysisFunction(nx64, 0x7100000020ULL));
+  CHECK_MSG(rh_lock.find("pthread_mutex_lock") != std::string::npos && rh_lock.find("jump(") == std::string::npos,
+            "reopened tailcall degraded:\n" << rh_lock);
+  CHECK_MSG(rh_memmove.find("my_memmove") != std::string::npos,
+            "reopened user rename on PLT stub lost:\n" << rh_memmove);
+  CHECK_MSG(rh_audio.find("StopAudioOut(arg1 + 0xea8)") != std::string::npos &&
+                rh_audio.find("return 1") == std::string::npos,
+            "reopened PLT user prototype / noreturn lost:\n" << rh_audio);
+
+  rbv->GetFile()->Close();
+  std::filesystem::remove(tmp_path);
+}
+
+TEST_CASE("Switch AArch32 NSO0 ARM32 PLT scans external vs local stubs cleanly and Kip1View opens") {
+  // 1. AArch32 Switch NSO0 with 1 external ARM32 PLT stub + 1 local ARM32 PLT stub.
+  std::vector<uint8_t> flat(0x3000, 0);
+  put32(flat, 0x00, {0xEA000006U, 0x100U}); // b +0x20; mod0_off = 0x100
+  // +0x20: caller: push {lr}; bl +0x80 (ext_arm32_fn); bl +0x90 (local_arm32_fn); pop {pc}
+  put32(flat, 0x20, {0xE92D4000U, 0xEB000015U, 0xEB000018U, 0xE8BD8000U});
+  // +0x40: local_arm32_fn: mov r0, #0x33; bx lr
+  put32(flat, 0x40, {0xE3A00033U, 0xE12FFF1EU});
+  // +0x80: ARM32 PLT #1 -> GOT +0x2200 (ext_arm32_fn)
+  put32(flat, 0x80, {0xE28FC600U, 0xE28CCA02U, 0xE5BCF178U});
+  // +0x90: ARM32 PLT #2 -> GOT +0x2204 (local_arm32_fn)
+  put32(flat, 0x90, {0xE28FC600U, 0xE28CCA02U, 0xE5BCF16CU});
+
+  std::memcpy(flat.data() + 0x100, "MOD0", 4);
+  wr_u32_le(flat.data() + 0x104, 0x2000 - 0x100);
+  wr_u32_le(flat.data() + 0x108, 0x3000 - 0x100);
+  wr_u32_le(flat.data() + 0x10C, 0x3000 - 0x100);
+
+  const std::string strtab("\0ext_arm32_fn\0local_arm32_fn\0", 29);
+  std::memcpy(flat.data() + 0x1000, strtab.data(), strtab.size());
+  // 32-bit Elf32_Sym @ +0x1100 (16B each): [1]=ext_arm32_fn (UNDEF), [2]=local_arm32_fn (+0x40)
+  uint8_t* s1 = flat.data() + 0x1100 + 16;
+  wr_u32_le(s1 + 0, 1); s1[12] = (1U << 4) | 2U; wr_u16_le(s1 + 14, 0);
+  uint8_t* s2 = flat.data() + 0x1100 + 32;
+  wr_u32_le(s2 + 0, 14); wr_u32_le(s2 + 4, 0x40); wr_u32_le(s2 + 8, 8); s2[12] = (1U << 4) | 2U; wr_u16_le(s2 + 14, 1);
+
+  wr_u32_le(flat.data() + 0x1200, 1);
+  wr_u32_le(flat.data() + 0x1204, 3);
+  // 32-bit Elf32_Rel JMPREL @ +0x1300 (8B each): R_ARM_JUMP_SLOT = 22
+  wr_u32_le(flat.data() + 0x1300, 0x2200U); wr_u32_le(flat.data() + 0x1304, (1U << 8) | 22U);
+  wr_u32_le(flat.data() + 0x1308, 0x2204U); wr_u32_le(flat.data() + 0x130C, (2U << 8) | 22U);
+
+  size_t dpos = 0x2000;
+  auto push_dyn32 = [&](uint32_t tag, uint32_t val) {
+    wr_u32_le(flat.data() + dpos, tag);
+    wr_u32_le(flat.data() + dpos + 4, val);
+    dpos += 8;
+  };
+  push_dyn32(4, 0x1200);   // DT_HASH
+  push_dyn32(5, 0x1000);   // DT_STRTAB
+  push_dyn32(10, 0x100);   // DT_STRSZ
+  push_dyn32(6, 0x1100);   // DT_SYMTAB
+  push_dyn32(11, 16);      // DT_SYMENT
+  push_dyn32(3, 0x2200);   // DT_PLTGOT
+  push_dyn32(23, 0x1300);  // DT_JMPREL
+  push_dyn32(2, 16);       // DT_PLTRELSZ
+  push_dyn32(20, 17);      // DT_PLTREL = DT_REL
+  push_dyn32(19, 8);       // DT_RELENT
+  push_dyn32(0, 0);
+
+  std::vector<uint8_t> nso32(0x100 + flat.size(), 0);
+  std::memcpy(nso32.data(), "NSO0", 4);
+  wr_u32_le(nso32.data() + 0x10, 0x100);  wr_u32_le(nso32.data() + 0x14, 0x0000); wr_u32_le(nso32.data() + 0x18, 0x1000);
+  wr_u32_le(nso32.data() + 0x20, 0x1100); wr_u32_le(nso32.data() + 0x24, 0x1000); wr_u32_le(nso32.data() + 0x28, 0x1000);
+  wr_u32_le(nso32.data() + 0x30, 0x2100); wr_u32_le(nso32.data() + 0x34, 0x2000); wr_u32_le(nso32.data() + 0x38, 0x1000);
+  wr_u32_le(nso32.data() + 0x60, 0x1000);
+  wr_u32_le(nso32.data() + 0x64, 0x1000);
+  wr_u32_le(nso32.data() + 0x68, 0x1000);
+  std::memcpy(nso32.data() + 0x100, flat.data(), flat.size());
+
+  auto nso_vt = BinaryViewType::GetByName("Switch NSO0");
+  REQUIRE(nso_vt != nullptr);
+  auto bv32 = nso_vt->Create(new BinaryData(new FileMetadata(), nso32.data(), nso32.size()));
+  REQUIRE(bv32 && bv32->Init());
+  bv32->UpdateAnalysisAndWait();
+
+  CHECK_MSG(bv32->GetDefaultPlatform()->GetName() == "nx-aarch32",
+            "expected nx-aarch32, got " << bv32->GetDefaultPlatform()->GetName());
+  CHECK_MSG(bv32->GetSymbolsOfType(ExternalSymbol).size() == 1U, "expected 1 ARM32 ExternalSymbol");
+  CHECK_MSG(bv32->GetSymbolsOfType(ImportAddressSymbol).size() == 1U, "expected 1 ARM32 ImportAddressSymbol");
+  CHECK_MSG(bv32->GetSymbolsOfType(ImportedFunctionSymbol).size() == 1U, "expected 1 ARM32 ImportedFunctionSymbol");
+
+  auto nx32p = Platform::GetByName("nx-aarch32");
+  auto caller32 = bv32->GetAnalysisFunction(nx32p, bv32->GetStart() + 0x20ULL);
+  REQUIRE(caller32 != nullptr);
+  const std::string h32 = dump_hlil(caller32);
+  CHECK_MSG(h32.find("ext_arm32_fn") != std::string::npos, "expected external ARM32 PLT call:\n" << h32);
+  CHECK_MSG(h32.find("local_arm32_fn") != std::string::npos || h32.find("0x33") != std::string::npos,
+            "expected local ARM32 PLT call folded to local_arm32_fn:\n" << h32);
+
+  // 2. Kip1View opens cleanly end-to-end.
+  std::vector<uint8_t> kip(0x100 + 0x1000, 0);
+  std::memcpy(kip.data(), "KIP1", 4);
+  std::memcpy(kip.data() + 4, "MiniKip", 7);
+  kip[0x1F] = 0x08; // 64-bit, uncompressed
+  wr_u32_le(kip.data() + 0x20, 0);      // text moff
+  wr_u32_le(kip.data() + 0x24, 0x1000); // text dsz
+  wr_u32_le(kip.data() + 0x28, 0x1000); // text csz
+  put32(kip, 0x100, {0xD65F03C0U});     // ret
+  auto kip_vt = BinaryViewType::GetByName("Switch KIP1");
+  REQUIRE(kip_vt != nullptr);
+  auto kip_raw = new BinaryData(new FileMetadata(), kip.data(), kip.size());
+  REQUIRE(kip_vt->IsTypeValidForData(kip_raw));
+  auto kbv = kip_vt->Create(kip_raw);
+  REQUIRE(kbv && kbv->Init());
+  CHECK_MSG(kbv->GetDefaultPlatform()->GetName() == "nx-aarch64", "expected nx-aarch64 for 64-bit KIP1");
+}
+
+TEST_CASE("Switch .eh_frame_hdr search table, .eh_frame DWARF64/indirect fallback, R_AARCH64_COPY in .bss, TLS, IRELATIVE, and 64-bit DT_REL") {
+  // 1. Verify .eh_frame_hdr search table discovers an unreferenced, unexported function at +0x80 on PIE base 0x7100000000.
+  auto sm = build_nx64_module(true);
+  // Add an unreferenced leaf function at +0x80 (`mov w0, #0x44; ret`) and point .eh_frame_hdr at it.
+  put32(sm.flat, 0x80, {0x52800880U, 0xD65F03C0U});
+  // .eh_frame_hdr @ +0x1400: ver=1, eh_ptr=omit(0xFF), fde_count=udata4(0x03)=1, table=datarel|sdata4(0x3B)
+  wr_u32_le(sm.flat.data() + 0x1404, 1U); // fde_count = 1 (must NOT be rebased by base_addr!)
+  wr_u32_le(sm.flat.data() + 0x1408, static_cast<uint32_t>(0x80 - 0x1400));
+  wr_u32_le(sm.flat.data() + 0x140C, 0x10U);
+
+  // Add .bss (offset 0x3000, size 0x1000) and test R_AARCH64_COPY @ 0x3010 (in .bss beyond flat.size()),
+  // R_AARCH64_TLS_TPREL64 @ 0x2500, R_AARCH64_IRELATIVE @ 0x2508 -> +0x90, and 64-bit DT_REL @ 0x1600!
+  put32(sm.flat, 0x90, {0x52800AA0U, 0xD65F03C0U}); // IRELATIVE resolver @ +0x90
+  // Extend strtab + symtab with [2] = "copied_global" (UNDEF, object)
+  const size_t copy_name_off = 0x40;
+  std::memcpy(sm.flat.data() + 0x1000 + copy_name_off, "copied_global\0", 14);
+  uint8_t* sym2 = sm.flat.data() + 0x1100 + 2 * 24;
+  wr_u32_le(sym2 + 0, static_cast<uint32_t>(copy_name_off));
+  sym2[4] = (1U << 4) | 1U; // STB_GLOBAL | STT_OBJECT
+  wr_u16_le(sym2 + 6, 0);   // SHN_UNDEF
+  wr_u32_le(sm.flat.data() + 0x1204, 3); // DT_HASH nchain = 3
+
+  // DT_RELA @ +0x1500 (3 entries * 24B = 72B):
+  //   [0]: R_AARCH64_COPY (1024) at 0x3010 (.bss!) for sym 2
+  //   [1]: R_AARCH64_TLS_TPREL64 (1030) at 0x2500
+  //   [2]: R_AARCH64_IRELATIVE (1032) at 0x2508 addend=0x90
+  wr_u64_le(sm.flat.data() + 0x1500, 0x3010ULL);
+  wr_u64_le(sm.flat.data() + 0x1508, (2ULL << 32) | 1024ULL);
+  wr_u64_le(sm.flat.data() + 0x1510, 0ULL);
+
+  wr_u64_le(sm.flat.data() + 0x1518, 0x2500ULL);
+  wr_u64_le(sm.flat.data() + 0x1520, 1030ULL);
+  wr_u64_le(sm.flat.data() + 0x1528, 0ULL);
+
+  wr_u64_le(sm.flat.data() + 0x1530, 0x2508ULL);
+  wr_u64_le(sm.flat.data() + 0x1538, 1032ULL);
+  wr_u64_le(sm.flat.data() + 0x1540, 0x90ULL);
+
+  // 64-bit DT_REL @ +0x1600 (1 entry * 16B): R_AARCH64_RELATIVE (1027) at 0x2510 with implicit addend 0x20
+  wr_u64_le(sm.flat.data() + 0x2510, 0x20ULL);
+  wr_u64_le(sm.flat.data() + 0x1600, 0x2510ULL);
+  wr_u64_le(sm.flat.data() + 0x1608, 1027ULL);
+
+  // Append DT_RELA/RELASZ/RELAENT and DT_REL/RELSZ/RELENT into .dynamic
+  size_t dpos = 0x2000 + 6 * 16;
+  auto push_d = [&](uint64_t tag, uint64_t val) {
+    wr_u64_le(sm.flat.data() + dpos, tag);
+    wr_u64_le(sm.flat.data() + dpos + 8, val);
+    dpos += 16;
+  };
+  push_d(7, 0x1500);  // DT_RELA
+  push_d(8, 72);      // DT_RELASZ
+  push_d(9, 24);      // DT_RELAENT
+  push_d(17, 0x1600); // DT_REL
+  push_d(18, 16);     // DT_RELSZ
+  push_d(19, 16);     // DT_RELENT
+  push_d(0, 0);
+
+  // Wrap into NSO0 with .bss size = 0x1000.
+  std::vector<uint8_t> nso(0x100 + sm.flat.size(), 0);
+  std::memcpy(nso.data(), "NSO0", 4);
+  wr_u32_le(nso.data() + 0x10, 0x100);  wr_u32_le(nso.data() + 0x14, 0x0000); wr_u32_le(nso.data() + 0x18, 0x1000);
+  wr_u32_le(nso.data() + 0x20, 0x1100); wr_u32_le(nso.data() + 0x24, 0x1000); wr_u32_le(nso.data() + 0x28, 0x1000);
+  wr_u32_le(nso.data() + 0x30, 0x2100); wr_u32_le(nso.data() + 0x34, 0x2000); wr_u32_le(nso.data() + 0x38, 0x1000);
+  wr_u32_le(nso.data() + 0x3C, 0x1000); // bss_size
+  wr_u32_le(nso.data() + 0x60, 0x1000);
+  wr_u32_le(nso.data() + 0x64, 0x1000);
+  wr_u32_le(nso.data() + 0x68, 0x1000);
+  std::memcpy(nso.data() + 0x100, sm.flat.data(), sm.flat.size());
+
+  auto nso_vt = BinaryViewType::GetByName("Switch NSO0");
+  REQUIRE(nso_vt != nullptr);
+  auto bv = nso_vt->Create(new BinaryData(new FileMetadata(), nso.data(), nso.size()));
+  REQUIRE(bv && bv->Init());
+  bv->UpdateAnalysisAndWait();
+
+  const uint64_t base = bv->GetStart();
+  auto nx64 = Platform::GetByName("nx-aarch64");
+  REQUIRE(nx64 != nullptr);
+  CHECK_MSG(bv->GetAnalysisFunction(nx64, base + 0x80ULL) != nullptr,
+            ".eh_frame_hdr search table failed to discover unreferenced function at +0x80");
+  CHECK_MSG(bv->GetAnalysisFunction(nx64, base + 0x90ULL) != nullptr,
+            "R_AARCH64_IRELATIVE failed to seed resolver at +0x90");
+  auto copy_sym = bv->GetSymbolByAddress(base + 0x3010ULL);
+  CHECK_MSG(copy_sym && copy_sym->GetType() == ImportedDataSymbol && copy_sym->GetRawName() == "copied_global",
+            "R_AARCH64_COPY in .bss failed to define ImportedDataSymbol at +0x3010");
+  DataVariable tls_dv;
+  CHECK_MSG(bv->GetDataVariableAtAddress(base + 0x2500ULL, tls_dv),
+            "R_AARCH64_TLS_TPREL64 failed to define TLS slot DataVariable at +0x2500");
+  uint64_t rel_val = 0;
+  REQUIRE(read_view_u64(bv, base + 0x2510ULL, rel_val));
+  CHECK_MSG(rel_val == base + 0x20ULL,
+            "64-bit DT_REL R_AARCH64_RELATIVE failed: got 0x" << std::hex << rel_val);
+
+  // 2. Direct unit test of .eh_frame DWARF64 CIE/FDE fallback walker with DW_EH_PE_indirect (0x9B).
+  NxModuleImage ehmod;
+  ehmod.base_addr = 0x7100000000ULL;
+  ehmod.text = {0, 0x1000};
+  ehmod.flat.assign(0x2000, 0);
+  ehmod.mod0 = NxMod0Info{};
+  ehmod.mod0->eh_frame_hdr_start_va = ehmod.base_addr + 0x1400ULL;
+  ehmod.mod0->eh_frame_hdr_end_va = ehmod.base_addr + 0x1420ULL;
+  // .eh_frame_hdr @ +0x1400: ver=1, eh_ptr=pcrel|sdata4(0x1B) -> +0x1500, fde_count=omit(0xFF), table=omit(0xFF)
+  ehmod.flat[0x1400] = 1;
+  ehmod.flat[0x1401] = 0x1B;
+  ehmod.flat[0x1402] = 0xFF;
+  ehmod.flat[0x1403] = 0xFF;
+  wr_u32_le(ehmod.flat.data() + 0x1404, static_cast<uint32_t>(0x1500 - 0x1404));
+  // Indirect pointer slot @ +0x1700 holding target VA `base + 0x140`
+  wr_u64_le(ehmod.flat.data() + 0x1700, ehmod.base_addr + 0x140ULL);
+  // DWARF64 CIE @ +0x1500: length=0xFFFFFFFF, len64=18, cie_id=0 (8B), ver=1, aug="zR\0", caf=1, daf=1, ra=30, aug_len=1, fde_enc=0x9B (pcrel|sdata4|indirect)
+  size_t p = 0x1500;
+  wr_u32_le(ehmod.flat.data() + p, 0xFFFFFFFFU); p += 4;
+  wr_u64_le(ehmod.flat.data() + p, 18ULL); p += 8; // body = 8(id)+1(ver)+3("zR\0")+1(caf)+1(daf)+1(ra)+1(alen)+1(enc)+1(pad) = 18
+  wr_u64_le(ehmod.flat.data() + p, 0ULL); p += 8;
+  ehmod.flat[p++] = 1;
+  ehmod.flat[p++] = 'z'; ehmod.flat[p++] = 'R'; ehmod.flat[p++] = 0;
+  ehmod.flat[p++] = 1; ehmod.flat[p++] = 1; ehmod.flat[p++] = 30;
+  ehmod.flat[p++] = 1; ehmod.flat[p++] = 0x9B; ehmod.flat[p++] = 0;
+  // DWARF64 FDE right after CIE: length=0xFFFFFFFF, len64=16, cie_ptr=(body - 0x1500), pc_begin=pcrel to 0x1700
+  const size_t fde_body = p + 12;
+  wr_u32_le(ehmod.flat.data() + p, 0xFFFFFFFFU); p += 4;
+  wr_u64_le(ehmod.flat.data() + p, 16ULL); p += 8;
+  wr_u64_le(ehmod.flat.data() + p, static_cast<uint64_t>(fde_body - 0x1500)); p += 8;
+  const int32_t pc_rel = static_cast<int32_t>(0x1700 - static_cast<int64_t>(p));
+  wr_u32_le(ehmod.flat.data() + p, static_cast<uint32_t>(pc_rel)); p += 4;
+  wr_u32_le(ehmod.flat.data() + p, 0x20U); p += 4;
+  wr_u32_le(ehmod.flat.data() + p, 0U); // terminator
+
+  const auto eh_fns = parse_nx_unwind_functions(ehmod, true);
+  REQUIRE(eh_fns.size() == 1U);
+  CHECK_MSG(eh_fns[0] == ehmod.base_addr + 0x140ULL,
+            "DWARF64 .eh_frame indirect FDE returned wrong address: 0x" << std::hex << eh_fns[0]);
 }
 
 } // namespace

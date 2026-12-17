@@ -6,6 +6,7 @@
 #include "arch/vfpv2.hpp"
 #include "armv7.h"
 #include "il.h"
+#include "util.hpp"
 
 namespace armgame {
 
@@ -14,8 +15,61 @@ using namespace armv7;
 
 namespace {
 
-inline uint32_t read_u32le(const uint8_t* p) {
-  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+// Stock armv7/thumb2 lifts `vpush`/`vpop {d8, d9, ...}` as separate 8-byte partial subregister
+// pushes/pops on `q4..q7`, preventing BN from proving full-width `q4..q7` callee-save restoration
+// and leaking bogus `int128_t` parameters. Coalescing aligned `(d(2k), d(2k+1))` pairs into
+// 16-byte `q(k)` pushes/pops preserves the exact little-endian stack layout while keeping full-width SSA.
+bool try_lift_vpush_vpop_quads(LowLevelILFunction& il, const uint8_t* data, size_t max_len,
+                               bool is_thumb, BNEndianness endian) {
+  if (endian != LittleEndian || max_len < 4) return false;
+  bool is_vpush = false;
+  bool is_vpop = false;
+  uint32_t start = 0;
+  uint32_t imm8 = 0;
+  if (!is_thumb) {
+    const uint32_t w = rd_u32_le(data);
+    is_vpush = (w & 0xFFBF0F00U) == 0xED2D0B00U;
+    is_vpop = (w & 0xFFBF0F00U) == 0xECBD0B00U;
+    start = (((w >> 22) & 1U) << 4) | ((w >> 12) & 0xFU);
+    imm8 = w & 0xFFU;
+  } else {
+    const uint16_t hw0 = rd_u16_le(data);
+    const uint16_t hw1 = rd_u16_le(data + 2);
+    is_vpush = ((hw0 & 0xFFBFU) == 0xED2DU) && ((hw1 & 0x0F00U) == 0x0B00U);
+    is_vpop = ((hw0 & 0xFFBFU) == 0xECBDU) && ((hw1 & 0x0F00U) == 0x0B00U);
+    start = (((hw0 >> 6) & 1U) << 4) | ((hw1 >> 12) & 0xFU);
+    imm8 = hw1 & 0xFFU;
+  }
+  if ((!is_vpush && !is_vpop) || (imm8 & 1U) != 0U || imm8 < 4U) return false;
+  const uint32_t count = imm8 / 2U;
+  if (count > 16U || start + count > 32U) return false;
+
+  // Require at least one aligned even pair `(2k, 2k+1)` inside `[start, start + count)`.
+  const uint32_t first_even = (start + 1U) & ~1U;
+  if (first_even + 2U > start + count) return false;
+
+  if (is_vpush) {
+    for (uint32_t idx = start + count; idx > start;) {
+      if (idx >= start + 2U && (idx & 1U) == 0U) {
+        il.AddInstruction(il.Push(16, il.Register(16, REG_Q0 + ((idx - 2U) / 2U))));
+        idx -= 2U;
+      } else {
+        il.AddInstruction(il.Push(8, il.Register(8, REG_D0 + (idx - 1U))));
+        idx -= 1U;
+      }
+    }
+  } else {
+    for (uint32_t idx = start; idx < start + count;) {
+      if (idx + 2U <= start + count && (idx & 1U) == 0U) {
+        il.AddInstruction(il.SetRegister(16, REG_Q0 + (idx / 2U), il.Pop(16)));
+        idx += 2U;
+      } else {
+        il.AddInstruction(il.SetRegister(8, REG_D0 + idx, il.Pop(8)));
+        idx += 1U;
+      }
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -74,7 +128,7 @@ bool Armv7BugfixHook::GetInstructionInfo(const uint8_t* data, uint64_t addr, siz
   if (!ArchitectureHook::GetInstructionInfo(data, addr, maxLen, result)) return false;
   // Stock armv7 only emits SystemCall for `svc #0`; nx-aarch32 uses non-zero SVC immediates.
   if (!m_isThumb && maxLen >= 4) {
-    const uint32_t w = read_u32le(data);
+    const uint32_t w = rd_u32_le(data);
     const uint32_t cond = w >> 28;
     if (cond != 0xFU && (w & 0x0F000000U) == 0x0F000000U) {
       bool has_sc = false;
@@ -93,7 +147,7 @@ bool Armv7BugfixHook::GetInstructionInfo(const uint8_t* data, uint64_t addr, siz
 bool Armv7BugfixHook::GetInstructionText(const uint8_t* data, uint64_t addr, size_t& len,
                                          std::vector<InstructionTextToken>& result) {
   if (!m_isThumb && len >= 4) {
-    const uint32_t w = read_u32le(data);
+    const uint32_t w = rd_u32_le(data);
     if (vfpv2::is_stock_armv7_broken_vfp(w)) {
       len = 4;
       return vfpv2::format_text(w, addr, result, true);
@@ -104,8 +158,12 @@ bool Armv7BugfixHook::GetInstructionText(const uint8_t* data, uint64_t addr, siz
 
 bool Armv7BugfixHook::GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
                                                LowLevelILFunction& il) {
+  if (try_lift_vpush_vpop_quads(il, data, len, m_isThumb, GetEndianness())) {
+    len = 4;
+    return true;
+  }
   if (!m_isThumb && len >= 4) {
-    const uint32_t w = read_u32le(data);
+    const uint32_t w = rd_u32_le(data);
     if (vfpv2::is_stock_armv7_broken_vfp(w)) {
       len = 4;
       return vfpv2::lift(il, w, addr, vfpv2::RegModel::NativeDouble);

@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "loader/common.hpp"
+
 namespace armgame::loader {
 
 // ---- NXEXE v2 (Zero-JSON Binary Multi-NSO Container) ----
@@ -47,13 +49,13 @@ struct NxExeSymbolEntry {
   uint64_t addr = 0;
   uint64_t size = 0;
   std::string name;
-  uint8_t kind = 0;      // 0=auto/func, 1=func, 2=data, 3=thumb_func
+  uint8_t kind = 0; // 0=auto/func, 1=func, 2=data, 3=thumb_func
   uint32_t mod_idx = 0;
 };
 
 struct NxExeHeader {
   uint32_t version = 0;
-  uint32_t flags = 0; // bit 0 = is_aarch32
+  uint32_t flags = 0; // bit 0 = is_aarch32, bit 1 = explicit_arch (do not override from NPDM)
   uint64_t base_addr = 0;
   std::vector<NxExeModuleEntry> modules;
   std::vector<NxExeSymbolEntry> symbols;
@@ -83,7 +85,6 @@ struct NxMod0Info {
   uint64_t bss_end_va = 0;
   uint64_t eh_frame_hdr_start_va = 0;
   uint64_t eh_frame_hdr_end_va = 0;
-  uint64_t module_object_va = 0;
   // Optional libnx LNY0/LNY1/LNY2 or Horizon 19.0+ extensions
   uint64_t lny_got_start_va = 0;
   uint64_t lny_got_end_va = 0;
@@ -97,7 +98,7 @@ struct NxDynSymbol {
   uint64_t value = 0; // relative to module base (before adding base_addr)
   uint64_t size = 0;
   uint8_t bind = 0;       // STB_LOCAL=0, STB_GLOBAL=1, STB_WEAK=2
-  uint8_t type = 0;       // STT_NOTYPE=0, STT_OBJECT=1, STT_FUNC=2
+  uint8_t type = 0;       // STT_NOTYPE=0, STT_OBJECT=1, STT_FUNC=2, STT_TLS=6, STT_GNU_IFUNC=10
   uint8_t visibility = 0; // STV_DEFAULT=0, STV_INTERNAL=1, STV_HIDDEN=2, STV_PROTECTED=3
   uint16_t shndx = 0;
 };
@@ -158,9 +159,6 @@ struct NxModuleImage {
   bool has_explicit_arch = false;
   bool is_64bit = true;
   bool zbic_warning = false;
-  uint32_t hdr_dynstr_off = 0; // relative to rodata
-  uint32_t hdr_dynstr_size = 0;
-  uint32_t hdr_dynsym_off = 0; // relative to rodata
   uint32_t hdr_dynsym_size = 0;
   uint32_t hdr_api_info_off = 0; // relative to rodata
   uint32_t hdr_api_info_size = 0;
@@ -181,6 +179,21 @@ struct NxPltStub {
   uint64_t got_va = 0;
 };
 
+struct NxGotSlot {
+  uint64_t target_va = 0;
+  std::string sym_name;
+  bool is_external = false;  // true iff target resides in synthetic `.extern`
+  bool is_irelative = false; // true iff populated via R_*_IRELATIVE
+};
+
+struct NxLinkResult {
+  std::unordered_map<uint64_t, NxGotSlot> got_slots;        // got_va -> target & classification
+  std::unordered_map<uint64_t, std::string> copy_imports;   // place_va -> R_*_COPY symbol name
+  std::vector<uint64_t> tls_slots;                          // GOT slots holding TLS descriptors/offsets
+  std::vector<uint64_t> irelative_resolvers;                // resolver function VAs from IRELATIVE
+  ExternSlotAllocator extern_alloc;
+};
+
 // Magic checks
 bool is_nso0_magic(const uint8_t* data, size_t len);
 bool is_nro0_magic(const uint8_t* data, size_t len);
@@ -194,24 +207,18 @@ bool parse_kip1(const uint8_t* data, size_t len, NxModuleImage& out);
 bool parse_npdm(const uint8_t* data, size_t len, NxNpdmInfo& out);
 bool parse_nxexe_v2(const uint8_t* data, size_t len, NxExeHeader& out);
 
+// Lightweight 64-bit vs 32-bit probe from MOD0/.dynamic (no symbol/reloc parsing).
+bool probe_nx_module_is_64bit(const NxModuleImage& mod);
+
 // Parse MOD0, detect 64-bit vs 32-bit if unknown, and parse .dynamic / .dynsym / RELA / REL / RELR / JMPREL.
 void analyze_nx_module_elf(NxModuleImage& mod);
 
 // Two-pass Horizon rtld cross-module linker over 1 or more modules (mutating mod.flat in-place).
-// Populates `got_slots` (resolved GOT/JMPREL slot VAs -> target VAs, excluding TLSDESC) and `externs`
-// (unresolved symbol names -> synthetic .extern VAs starting at `extern_base + W`).
-struct NxLinkResult {
-  std::unordered_map<uint64_t, uint64_t> got_targets;          // got_va -> resolved target VA
-  std::unordered_map<uint64_t, std::string> got_sym_names;     // got_va -> symbol name
-  std::unordered_map<std::string, uint64_t> extern_symbols;    // unresolved name -> .extern VA
-  std::unordered_map<std::string, uint64_t> extern_slot_sizes; // unresolved name -> reserved bytes
-  uint64_t extern_end_va = 0;
-  size_t relocs_applied = 0;
-};
 NxLinkResult link_nx_modules(std::vector<NxModuleImage>& mods, bool is_64bit, uint64_t extern_base);
 
-// Fast single-pass AArch64 PLT scanner (classic 16B, -z now 12B, BTI c 20B/16B; sign-extended ADRP).
+// Single-pass PLT scanners backed by the shared decoders in `analysis/veneers.hpp`.
 std::vector<NxPltStub> scan_aarch64_plt_stubs(const NxModuleImage& mod);
+std::vector<NxPltStub> scan_arm32_plt_stubs(const NxModuleImage& mod);
 
 // Instant function discovery via DWARF .eh_frame_hdr / .eh_frame (AArch64) or .ARM.exidx (AArch32).
 std::vector<uint64_t> parse_nx_unwind_functions(const NxModuleImage& mod, bool is_64bit);

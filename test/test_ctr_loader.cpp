@@ -257,8 +257,7 @@ TEST_CASE("3DS CRO internal relocs (seg +0x05 + Thumb), indexed export 0xFFFFFFF
   });
   std::memcpy(scode.data() + 0x180, "gsp::Gpu\0", 9);
 
-  auto sv = make_view(ctr, 0x00100000ULL, std::vector<uint8_t>(scode.begin(), scode.begin() + 0x200),
-                      SegmentReadable | SegmentExecutable);
+  auto sv = make_view(ctr, 0x00100000ULL, std::vector<uint8_t>(scode.begin(), scode.begin() + 0x200));
   sv->AddAutoSegment(0x00100200ULL, 0x100ULL, 0, 0, SegmentReadable | SegmentWritable);
   sv->AddFunctionForAnalysis(ctr, 0x00100060ULL);
   sv->UpdateAnalysisAndWait();
@@ -426,6 +425,246 @@ TEST_CASE("3DSX loader applies page-rounded TranslateAddr and resets stream betw
   CHECK_MSG(img.data_va == 0x00102000U, "data_va page-aligned");
   CHECK_MSG(rd_u32_le(img.code_bytes.data() + 4) == 0x00101000U, "abs reloc -> 0x00101000");
   CHECK_MSG(rd_u32_le(img.code_bytes.data() + 8) == (0x00102000U - 0x00100008U), "PREL31 reloc exact");
+
+  // Also open end-to-end in 3DSX BinaryViewType.
+  auto vt = BinaryViewType::GetByName("3DSX");
+  REQUIRE(vt != nullptr);
+  auto raw = new BinaryData(new FileMetadata(), buf.data(), buf.size());
+  REQUIRE(vt->IsTypeValidForData(raw));
+  auto bv = vt->Create(raw);
+  REQUIRE(bv && bv->Init());
+  CHECK_MSG(bv->GetDefaultPlatform()->GetName() == "ctr-arm11", "expected ctr-arm11 for 3DSX");
+  CHECK_MSG(bv->GetSectionByName(".text") != nullptr, "expected 3DSX .text");
+  CHECK_MSG(bv->GetSectionByName(".rodata") != nullptr, "expected 3DSX .rodata");
+  CHECK_MSG(bv->GetSectionByName(".data") != nullptr, "expected 3DSX .data");
+}
+
+TEST_CASE("3DS CRO0 and CXIEXE .extern ExternalSymbols survive .bndb save and reopen without overwriting user renames") {
+  // 1. Standalone CRO0 with unresolved import `bar_from_cxi` -> .extern ExternalSymbol survives reopen!
+  auto cro = build_synthetic_cro("standalone.cro", false);
+  auto cro_vt = BinaryViewType::GetByName("3DS CRO0");
+  REQUIRE(cro_vt != nullptr);
+  auto cro_raw = new BinaryData(new FileMetadata(), cro.data(), cro.size());
+  REQUIRE(cro_vt->IsTypeValidForData(cro_raw));
+  auto cbv = cro_vt->Create(cro_raw);
+  REQUIRE(cbv && cbv->Init());
+  cbv->UpdateAnalysisAndWait();
+
+  auto ext_before = cbv->GetSymbolsOfType(ExternalSymbol);
+  REQUIRE(ext_before.size() == 1U);
+  const uint64_t ext_addr = ext_before[0]->GetAddress();
+  CHECK_MSG(ext_before[0]->GetRawName() == "bar_from_cxi",
+            "expected bar_from_cxi ExternalSymbol, got " << ext_before[0]->GetRawName());
+
+  const std::string tmp_cro =
+      (std::filesystem::temp_directory_path() / "armgame_test_cro_extern_reopen.bndb").string();
+  std::filesystem::remove(tmp_cro);
+  REQUIRE(cbv->CreateDatabase(tmp_cro));
+  cbv->GetFile()->Close();
+
+  auto rcro = Load(tmp_cro, true);
+  REQUIRE(rcro != nullptr);
+  rcro->UpdateAnalysisAndWait();
+  auto ext_after = rcro->GetSymbolsOfType(ExternalSymbol);
+  CHECK_MSG(ext_after.size() == 1U, "CRO0 ExternalSymbol vanished on reopen! count=" << ext_after.size());
+  auto rsym = rcro->GetSymbolByAddress(ext_addr);
+  CHECK_MSG(rsym && rsym->GetType() == ExternalSymbol && rsym->GetRawName() == "bar_from_cxi",
+            "CRO0 reopened ExternalSymbol missing at " << std::hex << ext_addr);
+  // Rename ExternalSymbol as user, save again, reopen, verify user rename is preserved!
+  rcro->DefineUserSymbol(new Symbol(ExternalSymbol, "user_bar_from_cxi", ext_addr));
+  const std::string tmp_cro2 =
+      (std::filesystem::temp_directory_path() / "armgame_test_cro_extern_reopen2.bndb").string();
+  std::filesystem::remove(tmp_cro2);
+  REQUIRE(rcro->CreateDatabase(tmp_cro2));
+  rcro->GetFile()->Close();
+  auto rcro2 = Load(tmp_cro2, true);
+  REQUIRE(rcro2 != nullptr);
+  auto rsym2 = rcro2->GetSymbolByAddress(ext_addr);
+  CHECK_MSG(rsym2 && rsym2->GetShortName() == "user_bar_from_cxi",
+            "CRO0 user rename on ExternalSymbol lost on reopen");
+  rcro2->GetFile()->Close();
+  std::filesystem::remove(tmp_cro);
+  std::filesystem::remove(tmp_cro2);
+
+  // 2. CXIEXE with a CRO whose named import is NOT exported by CRS -> .extern ExternalSymbol survives reopen!
+  std::vector<uint8_t> code(0x1000, 0);
+  put32(code, 0x00, {0xE12FFF1E});
+  std::vector<uint8_t> exh(0x400, 0);
+  wr_u32_le(exh.data() + 0x10, 0x00100000);
+  wr_u32_le(exh.data() + 0x14, 1);
+  wr_u32_le(exh.data() + 0x18, 0x1000);
+  std::string strtab("\0code\0exheader\0unres.cro\0", 25);
+  const uint32_t str_off = kCxiExeHeaderSize + 3 * kCxiExeModuleEntrySize;
+  uint32_t pcur = align_up32(str_off + static_cast<uint32_t>(strtab.size()), 16);
+  const uint32_t p_code = pcur; pcur = align_up32(pcur + static_cast<uint32_t>(code.size()), 16);
+  const uint32_t p_exh = pcur;  pcur = align_up32(pcur + static_cast<uint32_t>(exh.size()), 16);
+  const uint32_t p_cro = pcur;  pcur = align_up32(pcur + static_cast<uint32_t>(cro.size()), 16);
+  std::vector<uint8_t> cxi(pcur, 0);
+  std::memcpy(cxi.data(), "CXIEXE\0\0", 8);
+  wr_u32_le(cxi.data() + 0x08, kCxiExeVersion);
+  wr_u32_le(cxi.data() + 0x10, 3);
+  wr_u32_le(cxi.data() + 0x18, str_off);
+  wr_u32_le(cxi.data() + 0x1C, static_cast<uint32_t>(strtab.size()));
+  auto wm = [&](uint32_t idx, CxiModuleKind kind, uint32_t noff, uint32_t poff, uint32_t psz, uint32_t ta = 0,
+                uint32_t ts = 0) {
+    uint8_t* m = cxi.data() + kCxiExeHeaderSize + idx * kCxiExeModuleEntrySize;
+    wr_u32_le(m + 0x00, static_cast<uint32_t>(kind));
+    wr_u32_le(m + 0x04, noff);
+    wr_u32_le(m + 0x08, poff);
+    wr_u32_le(m + 0x0C, psz);
+    wr_u32_le(m + 0x10, ta);
+    wr_u32_le(m + 0x14, ts);
+  };
+  wm(0, CxiModuleKind::Code, 1, p_code, static_cast<uint32_t>(code.size()), 0x00100000, 0x1000);
+  wm(1, CxiModuleKind::ExHeader, 6, p_exh, static_cast<uint32_t>(exh.size()));
+  wm(2, CxiModuleKind::Cro, 15, p_cro, static_cast<uint32_t>(cro.size()));
+  std::memcpy(cxi.data() + str_off, strtab.data(), strtab.size());
+  std::memcpy(cxi.data() + p_code, code.data(), code.size());
+  std::memcpy(cxi.data() + p_exh, exh.data(), exh.size());
+  std::memcpy(cxi.data() + p_cro, cro.data(), cro.size());
+
+  auto cxi_vt = BinaryViewType::GetByName("3DS CXIEXE");
+  REQUIRE(cxi_vt != nullptr);
+  auto xbv = cxi_vt->Create(new BinaryData(new FileMetadata(), cxi.data(), cxi.size()));
+  REQUIRE(xbv && xbv->Init());
+  xbv->UpdateAnalysisAndWait();
+  auto xext_before = xbv->GetSymbolsOfType(ExternalSymbol);
+  REQUIRE(xext_before.size() == 1U);
+  const uint64_t xext_addr = xext_before[0]->GetAddress();
+
+  const std::string tmp_cxi =
+      (std::filesystem::temp_directory_path() / "armgame_test_cxi_extern_reopen.bndb").string();
+  std::filesystem::remove(tmp_cxi);
+  REQUIRE(xbv->CreateDatabase(tmp_cxi));
+  xbv->GetFile()->Close();
+  auto rcxi = Load(tmp_cxi, true);
+  REQUIRE(rcxi != nullptr);
+  rcxi->UpdateAnalysisAndWait();
+  auto xext_after = rcxi->GetSymbolsOfType(ExternalSymbol);
+  CHECK_MSG(xext_after.size() == 1U, "CXIEXE CRO ExternalSymbol vanished on reopen! count=" << xext_after.size());
+  auto xsym = rcxi->GetSymbolByAddress(xext_addr);
+  CHECK_MSG(xsym && xsym->GetRawName() == "bar_from_cxi", "CXIEXE reopened ExternalSymbol missing");
+  rcxi->GetFile()->Close();
+  std::filesystem::remove(tmp_cxi);
+}
+
+TEST_CASE("3DS CRO placement guards userland pages and 32-bit wraparound, NOI addends & static_anon_imports use .extern, and CXI .data memsz > filesz") {
+  // 1. Standalone CRO0 with:
+  //    - huge corrupt BSS segment (0xE5000000) that must not wrap into low addresses
+  //    - named import with R_ARM_ABS32_NOI (55) addend +0x18 reserving multi-slot .extern width
+  //    - static_anon_import falling back to .extern
+  std::vector<uint8_t> cro(0x400, 0);
+  std::memcpy(cro.data() + 0x80, "CRO0", 4);
+  wr_u32_le(cro.data() + 0x90, static_cast<uint32_t>(cro.size()));
+  wr_u32_le(cro.data() + 0xA4, 0xFFFFFFFFU);
+  wr_u32_le(cro.data() + 0xA8, 0xFFFFFFFFU);
+  wr_u32_le(cro.data() + 0xAC, 0xFFFFFFFFU);
+  // Module name @ 0x140 with mod_name_sz == 0 (tests zero-size fallback read)
+  std::memcpy(cro.data() + 0x140, "edge.cro\0", 9);
+  wr_u32_le(cro.data() + 0xC0, 0x140);
+  wr_u32_le(cro.data() + 0xC4, 0);
+  // Segments @ 0x160: [0] Code @ 0x200 (16B), [1] Data @ 0x220 (16B), [2] huge BSS (0xE5000000)
+  wr_u32_le(cro.data() + 0xC8, 0x160);
+  wr_u32_le(cro.data() + 0xCC, 3);
+  wr_u32_le(cro.data() + 0x160, 0x200); wr_u32_le(cro.data() + 0x164, 0x10); wr_u32_le(cro.data() + 0x168, 0);
+  wr_u32_le(cro.data() + 0x16C, 0x220); wr_u32_le(cro.data() + 0x170, 0x10); wr_u32_le(cro.data() + 0x174, 2);
+  wr_u32_le(cro.data() + 0x178, 0);     wr_u32_le(cro.data() + 0x17C, 0xE5000000U); wr_u32_le(cro.data() + 0x180, 3);
+  put32(cro, 0x200, {0xE12FFF1EU});
+  // Import named (header 0x100/0x104) @ 0x260: "noi_sym" -> batch @ 0x280 (R_ARM_ABS32_NOI = 55, addend = +0x18, writes Data+0)
+  std::memcpy(cro.data() + 0x240, "noi_sym\0", 8);
+  wr_u32_le(cro.data() + 0x100, 0x260);
+  wr_u32_le(cro.data() + 0x104, 1);
+  wr_u32_le(cro.data() + 0x260, 0x240);
+  wr_u32_le(cro.data() + 0x264, 0x280);
+  // Reloc batch @ 0x280 (12B): target_tag = (0 << 4) | 1 (seg 1 = Data, off 0), type = 55 (NOI), is_end = 1, addend = 0x18
+  wr_u32_le(cro.data() + 0x280, (0U << 4) | 1U);
+  cro[0x284] = 55;
+  cro[0x285] = 1;
+  wr_u32_le(cro.data() + 0x288, 0x18U);
+  // Static anon import (header 0x120/0x124) @ 0x2A0: seg_tag = (0x40 << 4) | 0, batch @ 0x2B0 (R_ARM_ABS32 = 2, writes Data+4)
+  wr_u32_le(cro.data() + 0x120, 0x2A0);
+  wr_u32_le(cro.data() + 0x124, 1);
+  wr_u32_le(cro.data() + 0x2A0, (0x40U << 4) | 0U);
+  wr_u32_le(cro.data() + 0x2A4, 0x2B0);
+  wr_u32_le(cro.data() + 0x2B0, (4U << 4) | 1U);
+  cro[0x2B4] = 2;
+  cro[0x2B5] = 1;
+  wr_u32_le(cro.data() + 0x2B8, 0U);
+
+  CroImage parsed_edge;
+  REQUIRE(parse_cro0(cro.data(), cro.size(), parsed_edge));
+  CHECK_MSG(parsed_edge.module_name == "edge.cro",
+            "CRO mod_name_sz=0 should not truncate module_name, got '" << parsed_edge.module_name << "'");
+
+  auto cro_vt = BinaryViewType::GetByName("3DS CRO0");
+  REQUIRE(cro_vt != nullptr);
+  auto ebv = cro_vt->Create(new BinaryData(new FileMetadata(), cro.data(), cro.size()));
+  REQUIRE(ebv && ebv->Init());
+  auto e_syms = ebv->GetSymbolsOfType(ExternalSymbol);
+  REQUIRE(e_syms.size() == 2U);
+  uint64_t noi_va = 0, anon_va = 0;
+  for (const auto& s : e_syms) {
+    if (s->GetRawName() == "noi_sym") noi_va = s->GetAddress();
+    else anon_va = s->GetAddress();
+  }
+  REQUIRE(noi_va != 0 && anon_va != 0);
+  // Verify R_ARM_ABS32_NOI +0x18 reserved >= 0x1C bytes so noi_va + 0x18 does NOT hit anon_va!
+  CHECK_MSG(noi_va + 0x18ULL != anon_va, "R_ARM_ABS32_NOI +0x18 collided with adjacent .extern symbol");
+  // Verify relocated Data+0 equals noi_va + 0x18 and Data+4 equals anon_va!
+  auto data_sec = ebv->GetSectionByName(".data");
+  REQUIRE(data_sec != nullptr);
+  uint32_t d0 = 0, d1 = 0;
+  REQUIRE(read_view_u32(ebv, data_sec->GetStart(), d0));
+  REQUIRE(read_view_u32(ebv, data_sec->GetStart() + 4ULL, d1));
+  CHECK_MSG(d0 == static_cast<uint32_t>(noi_va + 0x18ULL), "expected NOI reloc = noi_va + 0x18");
+  CHECK_MSG(d1 == static_cast<uint32_t>(anon_va), "expected static_anon_import reloc = anon_va");
+
+  // 2. CXIEXE: CRO hint near userland 0x1FF7F000 must skip 0x1FF80000..0x1FF82FFF to >= 0x20000000,
+  //    and CXI .data with da_rel >= payload_size (memsz > filesz) must still map cleanly.
+  std::vector<uint8_t> code(0x1000, 0);
+  put32(code, 0x00, {0xE12FFF1EU});
+  std::vector<uint8_t> exh(0x400, 0);
+  wr_u32_le(exh.data() + 0x10, 0x00100000); wr_u32_le(exh.data() + 0x14, 1); wr_u32_le(exh.data() + 0x18, 0x1000);
+  wr_u32_le(exh.data() + 0x20, 0x00101000); wr_u32_le(exh.data() + 0x24, 1); wr_u32_le(exh.data() + 0x28, 0x1000);
+  wr_u32_le(exh.data() + 0x30, 0x00102000); wr_u32_le(exh.data() + 0x34, 1); wr_u32_le(exh.data() + 0x38, 0x1000);
+  auto small_cro = build_synthetic_cro("hi.cro", false);
+  std::string st("\0code\0exheader\0hi.cro\0", 22);
+  const uint32_t so = kCxiExeHeaderSize + 3 * kCxiExeModuleEntrySize;
+  uint32_t pc = align_up32(so + static_cast<uint32_t>(st.size()), 16);
+  const uint32_t p_co = pc; pc = align_up32(pc + static_cast<uint32_t>(code.size()), 16);
+  const uint32_t p_ex = pc; pc = align_up32(pc + static_cast<uint32_t>(exh.size()), 16);
+  const uint32_t p_cr = pc; pc = align_up32(pc + static_cast<uint32_t>(small_cro.size()), 16);
+  std::vector<uint8_t> cxi(pc, 0);
+  std::memcpy(cxi.data(), "CXIEXE\0\0", 8);
+  wr_u32_le(cxi.data() + 0x08, kCxiExeVersion);
+  wr_u32_le(cxi.data() + 0x10, 3);
+  wr_u32_le(cxi.data() + 0x18, so);
+  wr_u32_le(cxi.data() + 0x1C, static_cast<uint32_t>(st.size()));
+  auto wm2 = [&](uint32_t idx, CxiModuleKind kind, uint32_t noff, uint32_t poff, uint32_t psz, uint32_t ta = 0,
+                 uint32_t ts = 0) {
+    uint8_t* m = cxi.data() + kCxiExeHeaderSize + idx * kCxiExeModuleEntrySize;
+    wr_u32_le(m + 0x00, static_cast<uint32_t>(kind));
+    wr_u32_le(m + 0x04, noff); wr_u32_le(m + 0x08, poff); wr_u32_le(m + 0x0C, psz);
+    wr_u32_le(m + 0x10, ta);   wr_u32_le(m + 0x14, ts);
+  };
+  wm2(0, CxiModuleKind::Code, 1, p_co, static_cast<uint32_t>(code.size()), 0x00100000, 0x1000);
+  wm2(1, CxiModuleKind::ExHeader, 6, p_ex, static_cast<uint32_t>(exh.size()));
+  // Hint CRO at 0x1FF80000 (userland start!) -> must be bumped to 0x20000000!
+  wm2(2, CxiModuleKind::Cro, 15, p_cr, static_cast<uint32_t>(small_cro.size()), 0x1FF80000U, 0);
+  std::memcpy(cxi.data() + so, st.data(), st.size());
+  std::memcpy(cxi.data() + p_co, code.data(), code.size());
+  std::memcpy(cxi.data() + p_ex, exh.data(), exh.size());
+  std::memcpy(cxi.data() + p_cr, small_cro.data(), small_cro.size());
+
+  auto cxi_vt = BinaryViewType::GetByName("3DS CXIEXE");
+  REQUIRE(cxi_vt != nullptr);
+  auto ubv = cxi_vt->Create(new BinaryData(new FileMetadata(), cxi.data(), cxi.size()));
+  REQUIRE(ubv && ubv->Init());
+  CHECK_MSG(ubv->GetSectionByName(".data") != nullptr, "CXI .data with memsz > filesz must still map");
+  auto hi_text = ubv->GetSectionByName("hi.cro.text");
+  REQUIRE(hi_text != nullptr);
+  CHECK_MSG(hi_text->GetStart() >= 0x20000000ULL,
+            "CRO colliding with userland 0x1FF80000 must move to >= 0x20000000, got 0x" << std::hex << hi_text->GetStart());
 }
 
 } // namespace

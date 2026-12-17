@@ -127,6 +127,27 @@ TEST_CASE("live byte edits increment armgame.context_generation and reanalyze ve
 
   const std::string h_after = dump_hlil(view->GetAnalysisFunction(gbaArm, base + 0x00));
   CHECK_MSG(h_after.find("target_b") != std::string::npos, "after edit expected target_b:\n" << h_after);
+
+  // Verify live byte edits preserve auto-detected switch helpers (re-populated after invalidation).
+  std::vector<uint8_t> scode(0x40, 0);
+  put16(scode, 0x00, {0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770});
+  put16(scode, 0x20, {0x2001, 0x4770});
+  auto sview = make_view(gbaThumb, base, scode);
+  sview->AddFunctionForAnalysis(gbaThumb, base + 0x20);
+  sview->UpdateAnalysisAndWait();
+  auto has_helper = [&](const std::vector<armgame::analysis::SwitchHelperInfo>& hs, uint64_t addr) {
+    for (const auto& h : hs) {
+      if (h.address == addr) return true;
+    }
+    return false;
+  };
+  CHECK_MSG(has_helper(armgame::analysis::load_switch_helpers(sview), base),
+            "expected __gnu_thumb1_case_uqi detected before edit");
+  uint8_t nop_patch[2] = {0xC0, 0x46};
+  CHECK(sview->Write(base + 0x20, nop_patch, sizeof(nop_patch)) == sizeof(nop_patch));
+  sview->UpdateAnalysisAndWait();
+  CHECK_MSG(has_helper(armgame::analysis::load_switch_helpers(sview), base),
+            "expected __gnu_thumb1_case_uqi preserved after live byte edit");
 }
 
 } // namespace

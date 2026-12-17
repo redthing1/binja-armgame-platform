@@ -107,29 +107,37 @@ TEST_CASE("Switch NX ConstantRenderers format NxResult and NxHipcHeader without 
   // fn3 @ +0x60: plain `uint32_t fn3(void)` returning 0x202 (MUST NOT render as NX_RESULT!)
   put32(code, 0x60, {0x52804040, 0xD65F03C0});
 
+  // fn4 @ +0x70: returns NxHipcHeader 0x80000004 (bit 31 set: Request, exch=8!)
+  //   movz w0, #4 ; movk w0, #0x8000, lsl #16 ; ret
+  put32(code, 0x70, {0x52800080, 0x72B00000, 0xD65F03C0});
+
   auto view = make_view(nx64, base, code);
   view->AddFunctionForAnalysis(nx64, base + 0x00);
   view->AddFunctionForAnalysis(nx64, base + 0x40);
   view->AddFunctionForAnalysis(nx64, base + 0x50);
   view->AddFunctionForAnalysis(nx64, base + 0x60);
+  view->AddFunctionForAnalysis(nx64, base + 0x70);
   view->UpdateAnalysisAndWait();
 
   auto f1 = view->GetAnalysisFunction(nx64, base + 0x40);
   auto f2 = view->GetAnalysisFunction(nx64, base + 0x50);
   auto f3 = view->GetAnalysisFunction(nx64, base + 0x60);
-  REQUIRE(f1 && f2 && f3);
+  auto f4 = view->GetAnalysisFunction(nx64, base + 0x70);
+  REQUIRE(f1 && f2 && f3 && f4);
   auto resT = Type::NamedType(view, QualifiedName("NxResult"));
   auto hipcT = Type::NamedType(view, QualifiedName("NxHipcHeader"));
   REQUIRE(resT && hipcT);
   f1->SetUserType(Type::FunctionType(resT, nx64->GetDefaultCallingConvention(), {}));
   f2->SetUserType(Type::FunctionType(hipcT, nx64->GetDefaultCallingConvention(), {}));
   f3->SetUserType(Type::FunctionType(Type::IntegerType(4, false), nx64->GetDefaultCallingConvention(), {}));
+  f4->SetUserType(Type::FunctionType(hipcT, nx64->GetDefaultCallingConvention(), {}));
   view->UpdateAnalysisAndWait();
 
   const std::string h0 = dump_hlil(view->GetAnalysisFunction(nx64, base + 0x00));
   const std::string h1 = dump_hlil(f1);
   const std::string h2 = dump_hlil(f2);
   const std::string h3 = dump_hlil(f3);
+  const std::string h4 = dump_hlil(f4);
 
   CHECK_MSG(h0.find("NX_RESULT(FS, 1)") != std::string::npos, "h0:\n" << h0);
   CHECK_MSG(h0.find("NX_RESULT(Kernel, InvalidHandle)") != std::string::npos, "h0:\n" << h0);
@@ -138,6 +146,47 @@ TEST_CASE("Switch NX ConstantRenderers format NxResult and NxHipcHeader without 
             "h2:\n" << h2);
   CHECK_MSG(h3.find("NX_RESULT") == std::string::npos && h3.find("NX_HIPC_HDR") == std::string::npos,
             "plain uint32 leaked into NX renderer! h3:\n" << h3);
+  CHECK_MSG(h4.find("NX_HIPC_HDR(Request, stat=0, send=0, recv=0, exch=8)") != std::string::npos,
+            "bit-31 NxHipcHeader (exch=8) failed to render, h4:\n" << h4);
+}
+
+TEST_CASE("GbaIrqMask multi-flag renderer parenthesizes under higher-precedence bitwise AND") {
+  auto gba = Platform::GetByName("gba-arm");
+  REQUIRE(gba != nullptr);
+  const uint64_t base = 0x08000000ULL;
+  std::vector<uint8_t> code(0x20, 0);
+  // `and r0, r0, #5 ; bx lr` with param/ret typed as GbaIrqMask -> `(IRQ_VBLANK | IRQ_VCOUNT)`!
+  put32(code, 0x00, {0xE2000005U, 0xE12FFF1EU});
+  auto view = make_view(gba, base, code);
+  view->AddFunctionForAnalysis(gba, base);
+  view->UpdateAnalysisAndWait();
+  auto fn = view->GetAnalysisFunction(gba, base);
+  REQUIRE(fn != nullptr);
+  auto maskT = Type::NamedType(view, QualifiedName("GbaIrqMask"));
+  REQUIRE(maskT != nullptr);
+  fn->SetUserType(Type::FunctionType(maskT, gba->GetDefaultCallingConvention(), {{"m", maskT}}));
+  view->UpdateAnalysisAndWait();
+  const std::string hlil = dump_hlil(fn);
+  CHECK_MSG(hlil.find("(IRQ_VBLANK | IRQ_VCOUNT)") != std::string::npos,
+            "expected parenthesized multi-flag GbaIrqMask under &, got:\n" << hlil);
+}
+
+TEST_CASE("HLIL_SYSCALL argument rendering accounts for syscall_info slot at args[0]") {
+  auto nx64 = Platform::GetByName("nx-aarch64");
+  REQUIRE(nx64 != nullptr);
+  // `mov w0, #0x202 ; svc #0x28 (svcReturnFromException(NxResult res)) ; ret`
+  // Must render `NX_RESULT(FS, 1)` on the NxResult argument (args[1]), NOT shift onto syscall number (args[0])!
+  std::vector<uint8_t> code;
+  put32(code, 0, {0x52804040U, 0xD4000501U, 0xD65F03C0U});
+  auto view = make_view(nx64, 0x7100000000ULL, code);
+  view->AddFunctionForAnalysis(nx64, 0x7100000000ULL);
+  view->UpdateAnalysisAndWait();
+  auto fn = view->GetAnalysisFunction(nx64, 0x7100000000ULL);
+  REQUIRE(fn != nullptr);
+  const std::string hlil = dump_hlil(fn);
+  CHECK_MSG(hlil.find("svcReturnFromException") != std::string::npos &&
+                hlil.find("NX_RESULT(FS, 1)") != std::string::npos,
+            "expected HLIL_SYSCALL argument 0x202 to render as NX_RESULT(FS, 1), got:\n" << hlil);
 }
 
 } // namespace

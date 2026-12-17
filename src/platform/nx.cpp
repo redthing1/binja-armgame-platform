@@ -36,7 +36,7 @@ class Nx32Platform : public Platform {
 
   void AdjustTypeParserInput(Ref<TypeParser> parser, std::vector<std::string>& arguments,
                              std::vector<std::pair<std::string, std::string>>&) override {
-    adjust_clang_target(std::move(parser), arguments, "armv7a-none-eabi");
+    adjust_clang_target(std::move(parser), arguments, "armv7a-none-eabihf");
   }
 };
 
@@ -120,7 +120,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
                                   64);
 
   // Always bind full-width x0..x7 (matching Nx64SvcCallingConvention::GetIntegerArgumentRegisters);
-  // using sub-registers w0..w7 causes BN 6.0 to silently reject custom parameter locations!
+  // sub-registers w0..w7 are rejected as custom parameter locations.
   auto rx = [&](const char* name, Ref<Type> type, int reg_num) {
     const std::string rname = "x" + std::to_string(reg_num);
     return FunctionParameter(name, std::move(type), CustomLocationSource,
@@ -479,7 +479,8 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
       {rr("io_pool", handleT, REG_R1), rp("phys_addr", u64, REG_R2, REG_R3), rr("size", u32, REG_R0),
        rr("mem_mapping", u32, REG_R4), rr("perm", u32, REG_R5)});
   add(0x3B, "svcDumpInfo", v, {rr("dump_type", u32, REG_R0), rr("arg0", u32, REG_R1)});
-  add(0x3C, "svcKernelDebug", v, {rr("debug_type", u32, REG_R0), rr("arg0", u32, REG_R1), rr("arg1", u32, REG_R2)});
+  add(0x3C, "svcKernelDebug", v,
+      {rr("debug_type", u32, REG_R0), rr("arg0", u32, REG_R1), rr("arg1", u32, REG_R2), rr("arg2", u32, REG_R3)});
   add(0x3D, "svcChangeKernelTraceState", v, {rr("state", u32, REG_R0)});
   add(0x40, "svcCreateSession", outHandlePair, {rr("is_light", b, REG_R2), rr("name", u32, REG_R3)});
   add(0x41, "svcAcceptSession", outHandle, {rr("port", handleT, REG_R1)});
@@ -600,8 +601,9 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
 } // namespace
 
 void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref<Architecture> thumb32) {
-  // Switch AArch64
-  auto arm64Cc = arm64->GetDefaultCallingConvention();
+  // Switch AArch64 (native AAPCS64 with callee-saved v8..v15 and HFA/HVA layout)
+  auto arm64Cc = arm64->GetCallingConventionByName("aapcs64");
+  if (!arm64Cc) arm64Cc = arm64->GetDefaultCallingConvention();
   auto arm64Svc = arm64->GetCallingConventionByName("nx-svc64");
   auto* nx64 = new Nx64Platform(arm64, "nx-aarch64");
   if (arm64Cc) {
@@ -613,9 +615,11 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
   Platform::Register("nx", nx64);
   register_nx64_syscalls(arm64, nx64);
 
-  // Switch AArch32 (ARM + Thumb-2)
-  auto arm32Cc = arm32->GetDefaultCallingConvention();
-  auto thumb32Cc = thumb32->GetDefaultCallingConvention();
+  // Switch AArch32 (hard-float ARMv8 AArch32 + Thumb-2 with full-width q4..q7 & r9 callee-saved)
+  auto arm32Cc = arm32->GetCallingConventionByName("aapcs-vfp");
+  if (!arm32Cc) arm32Cc = arm32->GetDefaultCallingConvention();
+  auto thumb32Cc = thumb32->GetCallingConventionByName("aapcs-vfp");
+  if (!thumb32Cc) thumb32Cc = thumb32->GetDefaultCallingConvention();
   auto arm32Svc = arm32->GetCallingConventionByName("nx-svc32");
   auto thumb32Svc = thumb32->GetCallingConventionByName("nx-svc32");
 

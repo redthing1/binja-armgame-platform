@@ -55,9 +55,10 @@ ValueLocation SwiCallingConvention::GetReturnValueLocation(BinaryView* view, con
         std::vector<ValueLocationComponent> comps;
         comps.reserve(members.size());
         for (size_t i = 0; i < members.size(); ++i) {
-          auto mt = members[i].type.GetValue();
+          auto mt = resolve_type(view, members[i].type.GetValue());
           comps.emplace_back(Variable::Register(REG_R0 + static_cast<uint32_t>(i)),
-                             static_cast<int64_t>(members[i].offset), mt ? mt->GetWidth() : 4);
+                             static_cast<int64_t>(members[i].offset),
+                             (mt && mt->GetWidth() > 0) ? mt->GetWidth() : 4);
         }
         return ValueLocation(comps);
       }
@@ -106,8 +107,8 @@ ValueLocation CtrSvcCallingConvention::GetReturnValueLocation(BinaryView* view, 
         std::vector<ValueLocationComponent> comps;
         uint32_t reg_idx = 0;
         for (const auto& m : members) {
-          auto mt = m.type.GetValue();
-          const size_t w = mt ? mt->GetWidth() : 4;
+          auto mt = resolve_type(view, m.type.GetValue());
+          const size_t w = (mt && mt->GetWidth() > 0) ? mt->GetWidth() : 4;
           const uint32_t nregs = static_cast<uint32_t>((w + 3) / 4);
           if (reg_idx + nregs > 6U) break;
           for (uint32_t j = 0; j < nregs; ++j) {
@@ -126,42 +127,43 @@ ValueLocation CtrSvcCallingConvention::GetReturnValueLocation(BinaryView* view, 
 // === Switch Horizon NX AArch64 SVC ===
 
 Nx64SvcCallingConvention::Nx64SvcCallingConvention(Architecture* arch, const std::string& name)
-    : CallingConvention(arch, name) {}
+    : CallingConvention(arch, name) {
+  for (uint32_t i = 0; i < 29U; ++i) {
+    m_x[i] = arch->GetRegisterByName("x" + std::to_string(i));
+  }
+  m_fp = arch->GetRegisterByName("fp");
+  m_lr = arch->GetRegisterByName("lr");
+  m_syscall_info = arch->GetRegisterByName("syscall_info");
+  for (uint32_t i = 0; i < 32U; ++i) {
+    m_v[i] = arch->GetRegisterByName("v" + std::to_string(i));
+  }
+}
 
 std::vector<uint32_t> Nx64SvcCallingConvention::GetIntegerArgumentRegisters() {
-  auto arch = GetArchitecture();
-  std::vector<uint32_t> regs;
-  regs.reserve(9);
-  regs.push_back(arch->GetRegisterByName("syscall_info"));
-  for (int i = 0; i <= 7; ++i) regs.push_back(arch->GetRegisterByName("x" + std::to_string(i)));
-  return regs;
+  return {m_syscall_info, m_x[0], m_x[1], m_x[2], m_x[3], m_x[4], m_x[5], m_x[6], m_x[7]};
 }
 
 std::vector<uint32_t> Nx64SvcCallingConvention::GetCallerSavedRegisters() {
-  auto arch = GetArchitecture();
   std::vector<uint32_t> regs;
   regs.reserve(20);
   // Horizon/Mesosphere SvcEntry zeroes/clobbers x0..x18 across SVC transitions.
-  for (int i = 0; i <= 18; ++i) regs.push_back(arch->GetRegisterByName("x" + std::to_string(i)));
-  regs.push_back(arch->GetRegisterByName("syscall_info"));
+  for (uint32_t i = 0; i <= 18U; ++i) regs.push_back(m_x[i]);
+  regs.push_back(m_syscall_info);
   return regs;
 }
 
 std::vector<uint32_t> Nx64SvcCallingConvention::GetCalleeSavedRegisters() {
-  auto arch = GetArchitecture();
   std::vector<uint32_t> regs;
   regs.reserve(12 + 32);
-  for (int i = 19; i <= 30; ++i) regs.push_back(arch->GetRegisterByName("x" + std::to_string(i)));
-  for (int i = 0; i <= 31; ++i) regs.push_back(arch->GetRegisterByName("v" + std::to_string(i)));
+  for (uint32_t i = 19U; i <= 28U; ++i) regs.push_back(m_x[i]);
+  regs.push_back(m_fp);
+  regs.push_back(m_lr);
+  for (uint32_t i = 0; i < 32U; ++i) regs.push_back(m_v[i]);
   return regs;
 }
 
-uint32_t Nx64SvcCallingConvention::GetIntegerReturnValueRegister() {
-  return GetArchitecture()->GetRegisterByName("x0");
-}
-uint32_t Nx64SvcCallingConvention::GetHighIntegerReturnValueRegister() {
-  return GetArchitecture()->GetRegisterByName("x1");
-}
+uint32_t Nx64SvcCallingConvention::GetIntegerReturnValueRegister() { return m_x[0]; }
+uint32_t Nx64SvcCallingConvention::GetHighIntegerReturnValueRegister() { return m_x[1]; }
 
 bool Nx64SvcCallingConvention::IsReturnTypeRegisterCompatible(BinaryView* view, Type* type) {
   auto t = resolve_type(view, type);
@@ -169,7 +171,6 @@ bool Nx64SvcCallingConvention::IsReturnTypeRegisterCompatible(BinaryView* view, 
 }
 
 ValueLocation Nx64SvcCallingConvention::GetReturnValueLocation(BinaryView* view, const ReturnValue& result) {
-  auto arch = GetArchitecture();
   auto t = resolve_type(view, result.type.GetValue());
   if (!t || t->GetClass() == VoidTypeClass) return ValueLocation();
   if (t->GetClass() == StructureTypeClass) {
@@ -180,9 +181,10 @@ ValueLocation Nx64SvcCallingConvention::GetReturnValueLocation(BinaryView* view,
         std::vector<ValueLocationComponent> comps;
         comps.reserve(members.size());
         for (size_t i = 0; i < members.size(); ++i) {
-          auto mt = members[i].type.GetValue();
-          comps.emplace_back(Variable::Register(arch->GetRegisterByName("x" + std::to_string(i))),
-                             static_cast<int64_t>(members[i].offset), mt ? mt->GetWidth() : 8);
+          auto mt = resolve_type(view, members[i].type.GetValue());
+          comps.emplace_back(Variable::Register(m_x[i]),
+                             static_cast<int64_t>(members[i].offset),
+                             (mt && mt->GetWidth() > 0) ? mt->GetWidth() : 8);
         }
         return ValueLocation(comps);
       }
@@ -230,8 +232,8 @@ ValueLocation Nx32SvcCallingConvention::GetReturnValueLocation(BinaryView* view,
         std::vector<ValueLocationComponent> comps;
         uint32_t reg_idx = 0;
         for (const auto& m : members) {
-          auto mt = m.type.GetValue();
-          const size_t w = mt ? mt->GetWidth() : 4;
+          auto mt = resolve_type(view, m.type.GetValue());
+          const size_t w = (mt && mt->GetWidth() > 0) ? mt->GetWidth() : 4;
           const uint32_t nregs = static_cast<uint32_t>((w + 3) / 4);
           if (reg_idx + nregs > 8U) break;
           for (uint32_t j = 0; j < nregs; ++j) {

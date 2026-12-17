@@ -169,4 +169,25 @@ TEST_CASE("ARMv4T LDR PC does not toggle Thumb mode while BX does") {
   REQUIRE(v5->GetInstructionInfo(u32_bytes(0xe12fff10U).data(), 0x100000, 4, bx5));
   CHECK(bx4.archTransitionByTargetAddr);
   CHECK(bx5.archTransitionByTargetAddr);
+
+  // ARMv4T indirect call idiom `add lr, pc, #0; bx r3` (0xE28FE000, 0xE12FFF13) must lift to LLIL_CALL!
+  std::vector<uint8_t> call_code;
+  put32(call_code, 0, {0xE28FE000U, 0xE12FFF13U, 0xE12FFF1EU});
+  auto v4p = Platform::GetByName("gba-arm");
+  REQUIRE(v4p != nullptr);
+  auto view = make_view(v4p, 0x08000000ULL, call_code);
+  view->AddFunctionForAnalysis(v4p, 0x08000000ULL);
+  view->UpdateAnalysisAndWait();
+  auto fn = view->GetAnalysisFunction(v4p, 0x08000000ULL);
+  REQUIRE(fn != nullptr);
+  const std::string llil = dump_llil(fn);
+  CHECK_MSG(llil.find("call(r3)") != std::string::npos,
+            "`add lr, pc, #0; bx r3` must lift to LLIL_CALL, got:\n" << llil);
+
+  // ARMv6K hint encoding requires bits[15:12]==0xF and bits[11:8]==0 (reject 0xE320F100 and 0xE3200000).
+  auto v6 = Architecture::GetByName("arm-v6k-vfpv2");
+  REQUIRE(v6 != nullptr);
+  CHECK(decodes_info(v6, u32_bytes(0xE320F000U)));  // valid NOP
+  CHECK(!decodes_info(v6, u32_bytes(0xE320F100U))); // non-zero bits[11:8]
+  CHECK(!decodes_info(v6, u32_bytes(0xE3200000U))); // bits[15:12] != 0xF
 }

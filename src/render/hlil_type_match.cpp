@@ -1,13 +1,56 @@
 #include "render/hlil_type_match.hpp"
 
+#include "analysis/metadata.hpp"
+#include "util.hpp"
+
 using namespace BinaryNinja;
 
 namespace armgame::render {
 
 namespace {
 
+Ref<Type> resolve_syscall_func_type(const HighLevelILInstruction& expr) {
+  if (!expr.function) return nullptr;
+  auto fn = expr.function->GetFunction();
+  if (!fn) return nullptr;
+  auto view = fn->GetView();
+  auto plat = fn->GetPlatform();
+  if (!view || !plat) return nullptr;
+
+  Architecture* arch = analysis::arch_for_function_address(fn, expr.address);
+
+  uint32_t sc_id = 0xFFFFFFFFU;
+  if (analysis::is_nx64_platform(plat)) {
+    uint32_t w = 0;
+    if (read_view_u32(view, expr.address, w) && (w & 0xFFE0001FU) == 0xD4000001U) {
+      sc_id = 0x40000000U | ((w >> 5) & 0xFFFFU);
+    }
+  } else if (arch && arch->GetName().find("thumb") != std::string::npos) {
+    uint16_t hw = 0;
+    if (read_view_u16(view, expr.address, hw) && (hw & 0xFF00U) == 0xDF00U) {
+      sc_id = hw & 0xFFU;
+    }
+  } else {
+    uint32_t w = 0;
+    if (read_view_u32(view, expr.address, w) && (w >> 28) != 0xFU && (w & 0x0F000000U) == 0x0F000000U) {
+      uint32_t imm = w & 0x00FFFFFFU;
+      if ((analysis::is_gba_platform(plat) || analysis::is_nds_platform(plat)) &&
+          imm >= 0x10000U && (imm & 0xFFFFU) == 0U) {
+        imm >>= 16;
+      }
+      sc_id = imm;
+    }
+  }
+  if (sc_id == 0xFFFFFFFFU) return nullptr;
+  if (auto ty = view->GetSystemCallType(plat, sc_id)) return ty;
+  return plat->GetSystemCallType(sc_id);
+}
+
 Ref<Type> resolve_callee_func_type(const HighLevelILInstruction& call_expr) {
   if (!call_expr.function) return nullptr;
+  if (call_expr.operation == HLIL_SYSCALL || call_expr.operation == HLIL_SYSCALL_SSA) {
+    return resolve_syscall_func_type(call_expr);
+  }
   HighLevelILInstruction dest;
   switch (call_expr.operation) {
     case HLIL_CALL:
@@ -107,7 +150,9 @@ bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected
 
     case HLIL_CALL:
     case HLIL_CALL_SSA:
-    case HLIL_TAILCALL: {
+    case HLIL_TAILCALL:
+    case HLIL_SYSCALL:
+    case HLIL_SYSCALL_SSA: {
       if (auto fty = resolve_callee_func_type(expr)) {
         if (auto rt = fty->GetChildType().GetValue(); rt && type_has_name(rt, expected)) return true;
       }
@@ -264,17 +309,26 @@ bool parent_context_matches(const HighLevelILInstruction& instr, const char* exp
     }
     case HLIL_CALL:
     case HLIL_CALL_SSA:
-    case HLIL_TAILCALL: {
+    case HLIL_TAILCALL:
+    case HLIL_SYSCALL:
+    case HLIL_SYSCALL_SSA: {
       auto fty = resolve_callee_func_type(parent);
       if (!fty) return false;
       const auto params = fty->GetParameters();
       const auto args = parent.GetParameterExprs();
+      // In HLIL_SYSCALL/HLIL_SYSCALL_SSA, args[0] is the syscall number (FAKEREG_SYSCALL_INFO),
+      // while C prototype parameters correspond to args[1..N].
+      const size_t param_offset =
+          (parent.operation == HLIL_SYSCALL || parent.operation == HLIL_SYSCALL_SSA) ? 1U : 0U;
       size_t idx = 0;
       for (const auto& arg : args) {
         if (arg.exprIndex == cur.exprIndex) {
-          if (idx < params.size()) {
-            auto pt = params[idx].type.GetValue();
-            return pt && type_has_name(pt, expected);
+          if (idx >= param_offset) {
+            const size_t pidx = idx - param_offset;
+            if (pidx < params.size()) {
+              auto pt = params[pidx].type.GetValue();
+              return pt && type_has_name(pt, expected);
+            }
           }
           return false;
         }

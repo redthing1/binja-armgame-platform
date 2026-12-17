@@ -5,38 +5,19 @@
 #include <set>
 #include <string>
 
+#include "util.hpp"
+
 namespace armgame::analysis {
 
 using namespace BinaryNinja;
 
 namespace {
 
-uint16_t rd16(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
-}
-
-uint32_t rd32(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-bool read_u8(BinaryView* view, uint64_t addr, uint8_t& out) {
-  return view->Read(&out, addr, 1) == 1;
-}
-
-bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) {
-  uint8_t b[2];
-  if (view->Read(b, addr, 2) != 2) return false;
-  out = rd16(b);
-  return true;
-}
-
-bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
-  uint8_t b[4];
-  if (view->Read(b, addr, 4) != 4) return false;
-  out = rd32(b);
-  return true;
-}
+inline uint16_t rd16(const uint8_t* p) { return rd_u16_le(p); }
+inline uint32_t rd32(const uint8_t* p) { return rd_u32_le(p); }
+inline bool read_u8(BinaryView* view, uint64_t addr, uint8_t& out) { return view->Read(&out, addr, 1) == 1; }
+inline bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) { return read_view_u16(view, addr, out); }
+inline bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) { return read_view_u32(view, addr, out); }
 
 std::optional<SwitchHelperKind> match_helper_symbol_name(const std::string& name) {
   if (name == "__ARM_common_switch8" || name == "__ARM_switch8") return SwitchHelperKind::ArmccSwitch8;
@@ -121,13 +102,13 @@ std::optional<SwitchHelperInfo> match_armcc_thumb_helper(const uint8_t* buf, siz
       saw_clear_t = true;
     }
     // Load count from [rT, #0]: ldrb (0x7800), ldrh (0x8800), ldr (0x6800)
-    if ((hw & 0xFFC0U) == static_cast<uint16_t>(0x7800U | (tbl_reg << 3))) {
+    if ((hw & 0xFFF8U) == static_cast<uint16_t>(0x7800U | (tbl_reg << 3))) {
       saw_count_load = true;
       kind = SwitchHelperKind::ArmccSwitch8;
-    } else if ((hw & 0xFFC0U) == static_cast<uint16_t>(0x8800U | (tbl_reg << 3))) {
+    } else if ((hw & 0xFFF8U) == static_cast<uint16_t>(0x8800U | (tbl_reg << 3))) {
       saw_count_load = true;
       kind = SwitchHelperKind::ArmccSwitch16;
-    } else if ((hw & 0xFFC0U) == static_cast<uint16_t>(0x6800U | (tbl_reg << 3))) {
+    } else if ((hw & 0xFFF8U) == static_cast<uint16_t>(0x6800U | (tbl_reg << 3))) {
       saw_count_load = true;
       kind = SwitchHelperKind::ArmccSwitch32;
     }
@@ -190,7 +171,7 @@ std::optional<SwitchHelperInfo> match_armcc_arm_helper(const uint8_t* buf, size_
       kind = SwitchHelperKind::ArmccSwitch16;
     }
     // ldr r12, [r12/lr, rIdx, lsl #2]
-    if ((w & 0x0FF0FF80U) == 0x0790C100U && (((w >> 16) & 0xFU) == 12U || ((w >> 16) & 0xFU) == 14U)) {
+    if ((w & 0x0FF0FFF0U) == 0x0790C100U && (((w >> 16) & 0xFU) == 12U || ((w >> 16) & 0xFU) == 14U)) {
       saw_idx_load = true;
       kind = SwitchHelperKind::ArmccSwitch32;
     }
@@ -252,6 +233,7 @@ std::optional<size_t> extract_gcc_case_count(BinaryView* view, uint64_t func_sta
       const uint8_t src = static_cast<uint8_t>((hw >> 3) & 0xFU);
       if (src <= 7U) {
         tracked_reg = src;
+        if (a < scan_lo + 2) break;
         continue;
       }
     }
@@ -357,9 +339,8 @@ std::vector<SwitchHelperInfo> detect_and_store_switch_helpers(BinaryView* view) 
     const uint64_t seg_end = seg->GetEnd();
     if (seg_end <= seg_start) continue;
 
-    // Skip non-code data-semantics segments (e.g. GBA raw .rom when split out) only if another
-    // code section exists? Actually scanning 16 MB with a 2-byte prefix filter takes <3 ms,
-    // so scanning all file-backed executable segments guarantees we find helpers on GBA too!
+    // Scan all file-backed executable segments (the 2-byte prefix filter keeps full-ROM scans fast,
+    // including single-segment GBA/NDS images).
     const uint64_t backed_end = std::min<uint64_t>(seg_end, seg_start + seg->GetDataLength());
     if (backed_end <= seg_start) continue;
 

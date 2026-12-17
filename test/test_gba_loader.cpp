@@ -121,7 +121,7 @@ TEST_CASE("GBA loader opens cart and multiboot ROMs, lowers ARMv4T mov lr,pc + b
   REQUIRE(mb2_bv && mb2_bv->Init());
   CHECK_MSG(mb2_bv->GetEntryPoint() == 0x020000C0ULL, "non-B multiboot entry at 0xC0 must still be 0x020000C0");
 
-  // 4. .bndb save/reopen preserves segments, symbols, and mode.
+  // 4. .bndb save/reopen preserves segments, symbols, and mode (including explicit loader.gba.mode override!).
   const std::string tmp_path =
       (std::filesystem::temp_directory_path() / "armgame_test_gba_loader.bndb").string();
   std::filesystem::remove(tmp_path);
@@ -134,6 +134,30 @@ TEST_CASE("GBA loader opens cart and multiboot ROMs, lowers ARMv4T mov lr,pc + b
   CHECK_MSG(rview->GetSymbolByAddress(0x04000200ULL) != nullptr, "reopened GBA missing REG_IE");
   rview->GetFile()->Close();
   std::filesystem::remove(tmp_path);
+
+  // Explicit `loader.gba.mode = "cart"` override on a multiboot-looking ROM survives .bndb save/reopen!
+  const std::string tmp_cart =
+      (std::filesystem::temp_directory_path() / "armgame_test_gba_cart_override.bndb").string();
+  std::filesystem::remove(tmp_cart);
+  {
+    DataBuffer mb_buf(mb.data(), mb.size());
+    auto forced = Load(mb_buf, false, R"({"loader.gba.mode":"cart","analysis.linearSweep.autorun":false})");
+    REQUIRE(forced != nullptr);
+    CHECK_MSG(forced->GetEntryPoint() == 0x08000000ULL,
+              "forced cart mode expected entry 0x08000000, got " << std::hex << forced->GetEntryPoint());
+    REQUIRE(forced->CreateDatabase(tmp_cart));
+    forced->GetFile()->Close();
+  }
+  {
+    auto rforced = Load(tmp_cart, true);
+    REQUIRE(rforced != nullptr);
+    CHECK_MSG(rforced->GetEntryPoint() == 0x08000000ULL,
+              "reopened forced cart mode lost override, got " << std::hex << rforced->GetEntryPoint());
+    CHECK_MSG(rforced->GetSectionByName(".rom") != nullptr && rforced->GetSectionByName(".mb.rom") == nullptr,
+              "reopened forced cart mode must keep .rom section");
+    rforced->GetFile()->Close();
+  }
+  std::filesystem::remove(tmp_cart);
 }
 
 TEST_CASE("ARMv4T Thumb bx pc at halfword-aligned address jumps to (addr+4)&~3 and inline ARM switch recovers targets") {

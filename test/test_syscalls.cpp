@@ -71,8 +71,10 @@ TEST_CASE("all platforms register with related ARM/Thumb pairs and Clang target 
   check_triple("gba-arm", "armv4t-none-eabi");
   check_triple("nds-arm9", "armv5te-none-eabi");
   check_triple("nds-arm7", "armv4t-none-eabi");
-  check_triple("ctr-arm11", "armv6k-none-eabi");
-  check_triple("nx-aarch32", "armv7a-none-eabi");
+  check_triple("ctr-arm11", "armv6k-none-eabihf");
+  check_triple("ctr-arm11-thumb", "armv6k-none-eabihf");
+  check_triple("nx-aarch32", "armv7a-none-eabihf");
+  check_triple("nx-aarch32-thumb", "armv7a-none-eabihf");
   check_triple("nx-aarch64", "aarch64-none-elf");
 }
 
@@ -244,6 +246,20 @@ TEST_CASE("Switch NX AArch64 and AArch32 SVCs resolve cleanly via SYSCALLS") {
   CHECK(v32->GetTypeByName(QualifiedName("NxThreadLocalRegion32")) != nullptr);
   const std::string h32 = dump_hlil(v32->GetAnalysisFunction(nx32, 0x00100000));
   CHECK_MSG(h32.find("svcSendSyncRequest") != std::string::npos, "h32:\n" << h32);
+
+  // Verify exact parameter counts on 3DS svcRun (2 args) and NX32 svcKernelDebug (4 args).
+  auto ctr = Platform::GetByName("ctr-arm11");
+  REQUIRE(ctr != nullptr);
+  auto ctr_libs = ctr->GetTypeLibrariesByName("SYSCALLS");
+  REQUIRE(!ctr_libs.empty());
+  auto run_ty = ctr_libs[0]->GetNamedObject(QualifiedName("svcRun"));
+  REQUIRE(run_ty != nullptr);
+  CHECK_MSG(run_ty->GetParameters().size() == 2U,
+            "3DS svcRun (0x12) must take 2 args (process, info), got " << run_ty->GetParameters().size());
+  auto kd32_ty = v32->GetSystemCallType(nx32, 0x3C);
+  REQUIRE(kd32_ty != nullptr);
+  CHECK_MSG(kd32_ty->GetParameters().size() == 4U,
+            "NX32 svcKernelDebug (0x3C) must take 4 args, got " << kd32_ty->GetParameters().size());
 }
 
 } // namespace

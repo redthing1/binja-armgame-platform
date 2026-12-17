@@ -39,7 +39,7 @@ constexpr uint64_t kMaxDiscoverRounds = 3;
 
 bool is_gba_irq_vector_addr(uint64_t addr, const std::set<uint64_t>& extra_vectors) {
   // GBA hardware mirrors 32 KB IWRAM across 0x03000000..0x03FFFFFF (e.g. 0x03007FFC & 0x03FFFFFC).
-  if ((addr & 0xFF007FFFULL) == kGbaIrqVectorPhys) return true;
+  if (addr <= 0xFFFFFFFFULL && (addr & 0xFF007FFFULL) == kGbaIrqVectorPhys) return true;
   return extra_vectors.count(addr) != 0;
 }
 
@@ -53,19 +53,8 @@ bool is_ewram_addr(uint64_t addr) {
   return addr >= kGbaEwramStart && addr < kGbaEwramEnd;
 }
 
-bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) {
-  uint8_t b[2];
-  if (view->Read(b, addr, 2) != 2) return false;
-  out = rd_u16_le(b);
-  return true;
-}
-
-bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
-  uint8_t b[4];
-  if (view->Read(b, addr, 4) != 4) return false;
-  out = rd_u32_le(b);
-  return true;
-}
+inline bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) { return read_view_u16(view, addr, out); }
+inline bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) { return read_view_u32(view, addr, out); }
 
 std::optional<uint64_t> eval_const(const MediumLevelILInstruction& expr) {
   if (expr.operation == MLIL_CONST || expr.operation == MLIL_CONST_PTR) {
@@ -203,9 +192,6 @@ void add_copy_tag(BinaryView* view, Function* fn, Architecture* arch, uint64_t a
 void collect_const_rom_addrs_expr(const MediumLevelILInstruction& expr,
                                   const std::vector<std::pair<uint64_t, uint64_t>>& rom_ranges,
                                   std::set<uint64_t>& out) {
-  if (auto v = eval_const(expr)) {
-    if (in_ranges(*v & ~1ULL, rom_ranges)) out.insert(*v);
-  }
   expr.VisitExprs([&](const MediumLevelILInstruction& sub) {
     if (auto v = eval_const(sub)) {
       if (in_ranges(*v & ~1ULL, rom_ranges)) out.insert(*v);
@@ -430,8 +416,8 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
     clear_auto_copy_tags(fn);
     auto mlil = fn->GetMediumLevelIL();
     if (!mlil) continue;
-    auto arch = fn->GetArchitecture();
-    const bool is_thumb = arch->GetName().find("thumb") != std::string::npos;
+    const FunctionArchLookup arches(fn);
+    auto arch_at = [&](uint64_t addr) -> Architecture* { return arches.at(addr); };
 
     std::optional<uint64_t> dma3_src;
     std::optional<uint64_t> dma3_dst;
@@ -461,7 +447,7 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
       std::ostringstream oss;
       oss << "DMA3 ROM 0x" << std::hex << *dma3_src << " -> " << region << " 0x" << *dma3_dst
           << std::dec << " (" << bytes << " bytes)";
-      add_copy_tag(view, fn, arch, at_addr, oss.str());
+      add_copy_tag(view, fn, arch_at(at_addr), at_addr, oss.str());
       fn_tagged = true;
       dma3_src.reset();
       dma3_dst.reset();
@@ -514,16 +500,16 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
         size_t base_idx = 0;
 
         if (ins.operation == MLIL_SYSCALL || ins.operation == MLIL_SYSCALL_UNTYPED) {
-          uint8_t raw[4]{};
-          if (is_thumb) {
-            if (view->Read(raw, ins.address, 2) == 2 && raw[1] == 0xDF) swi_num = raw[0];
+          Architecture* ins_arch = arch_at(ins.address);
+          const bool ins_thumb = ins_arch && ins_arch->GetName().find("thumb") != std::string::npos;
+          if (ins_thumb) {
+            uint16_t hw = 0;
+            if (read_u16(view, ins.address, hw) && (hw & 0xFF00U) == 0xDF00U) swi_num = hw & 0xFFU;
           } else {
-            if (view->Read(raw, ins.address, 4) == 4) {
-              const uint32_t w = rd_u32_le(raw);
-              if ((w & 0x0F000000U) == 0x0F000000U) {
-                const uint32_t imm24 = w & 0x00FFFFFFU;
-                swi_num = (imm24 > 0xFFU) ? ((imm24 >> 16) & 0xFFU) : imm24;
-              }
+            uint32_t w = 0;
+            if (read_u32(view, ins.address, w) && (w & 0x0F000000U) == 0x0F000000U) {
+              const uint32_t imm24 = w & 0x00FFFFFFU;
+              swi_num = (imm24 > 0xFFU) ? ((imm24 >> 16) & 0xFFU) : imm24;
             }
           }
           if (params.size() >= 4) {
@@ -560,7 +546,7 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
                 std::ostringstream oss;
                 oss << "ROM 0x" << std::hex << *src_val << " -> " << region << " 0x" << *dst_val
                     << std::dec << " (" << total_bytes << " bytes)";
-                add_copy_tag(view, fn, arch, ins.address, oss.str());
+                add_copy_tag(view, fn, arch_at(ins.address), ins.address, oss.str());
                 fn_tagged = true;
               }
             }

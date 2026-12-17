@@ -1,3 +1,4 @@
+#include "data/ctr_services.hpp"
 #include "test_harness.hpp"
 #include "test_helpers.hpp"
 
@@ -170,6 +171,17 @@ TEST_CASE("3DS CTR SVC wrappers preserve exact structs/noreturn and reject inlin
     if (tref.tag && tref.tag->GetData() == "CTR IPC 0x0001 (0, 2)") found_ipc_tag = true;
   }
   CHECK_MSG(found_ipc_tag, "expected 'CTR IPC 0x0001 (0, 2)' tag on inlined IPC method");
+
+  // 4. Function that overwrites r0 after `svc #0x23` (`svc #0x23; mov r0, #0; bx lr`) must NOT be named svcCloseHandle.
+  std::vector<uint8_t> neg_code(0x20, 0);
+  put32(neg_code, 0x00, {0xEF000023, 0xE3A00000, 0xE12FFF1E});
+  auto neg_view = make_view(ctr, base, neg_code);
+  neg_view->AddFunctionForAnalysis(ctr, base);
+  neg_view->UpdateAnalysisAndWait();
+  auto neg_sym = neg_view->GetSymbolByAddress(base);
+  CHECK_MSG(!neg_sym || neg_sym->GetShortName().rfind("svcCloseHandle", 0) != 0,
+            "post-SVC r0 overwrite must not be misnamed svcCloseHandle: "
+                << (neg_sym ? neg_sym->GetShortName() : "<none>"));
 }
 
 TEST_CASE("3DS CTR IPC annotation tags constant CTR_IPC_CMD writes on svcSendSyncRequest callers") {
@@ -203,6 +215,57 @@ TEST_CASE("3DS CTR IPC annotation tags constant CTR_IPC_CMD writes on svcSendSyn
     if (tref.tag && tref.tag->GetData() == "CTR IPC 0x0001 (1, 2)") found_tag = true;
   }
   CHECK_MSG(found_tag, "expected 'CTR IPC 0x0001 (1, 2)' tag on caller");
+
+  // Out-of-order cmdbuf[2] written BEFORE cmdbuf[1] for srv:GetServiceHandle ("gsp::Gpu") recovers full 8-char name
+  // and registers g_ctr_srv_gsp_Gpu on the stored handle global!
+  // Hold TLS in r6 (callee-saved across inlined `svc #0x32`, unlike r4 which CTR SVC clobbers)
+  // and keep the two literal words non-adjacent so MLIL preserves separate out-of-order 32-bit stores.
+  std::vector<uint8_t> ooo(0x80, 0);
+  // +0x00:
+  //   push {r6, lr}            (E92D4040)
+  //   mrc  p15, 0, r6, c13,c0,3(EE1D6F70)
+  //   ldr  r2, [pc, #0x30]     (+0x08 -> +0x40: "gsp:" = 0x3A707367)
+  //   ldr  r3, [pc, #0x34]     (+0x0C -> +0x48: ":Gpu" = 0x7570473A)
+  //   str  r3, [r6, #0x88]     (cmdbuf[2] FIRST!)
+  //   str  r2, [r6, #0x84]     (cmdbuf[1] SECOND!)
+  //   ldr  r1, [pc, #0x24]     (+0x18 -> +0x44: 0x00050100)
+  //   str  r1, [r6, #0x80]     (cmdbuf[0])
+  //   mov  r1, #8              (E3A01008)
+  //   str  r1, [r6, #0x8C]     (cmdbuf[3] = len 8)
+  //   svc  #0x32               (EF000032)
+  //   ldr  r0, [r6, #0x8C]     (E596008C -> returned handle from cmdbuf[3])
+  //   ldr  r1, [pc, #0x14]     (+0x30 -> +0x4C: 0x00100100 writable global)
+  //   str  r0, [r1]            (E5810000)
+  //   pop  {r6, pc}            (E8BD8040)
+  put32(ooo, 0x00, {0xE92D4040U, 0xEE1D6F70U, 0xE59F2030U, 0xE59F3034U, 0xE5863088U, 0xE5862084U,
+                    0xE59F1024U, 0xE5861080U, 0xE3A01008U, 0xE586108CU, 0xEF000032U, 0xE596008CU,
+                    0xE59F1014U, 0xE5810000U, 0xE8BD8040U, 0xE1A00000U});
+  put32(ooo, 0x40, {0x3A707367U, 0x00050100U, 0x7570473AU, 0x00100100U});
+  auto ooo_view = make_view(ctr, base, ooo);
+  ooo_view->AddAutoSegment(0x00100100ULL, 0x100ULL, 0, 0, SegmentReadable | SegmentWritable);
+  ooo_view->AddFunctionForAnalysis(ctr, base);
+  ooo_view->UpdateAnalysisAndWait();
+  auto gsp_sym = ooo_view->GetSymbolByAddress(0x00100100ULL);
+  CHECK_MSG(gsp_sym && gsp_sym->GetShortName() == "g_ctr_srv_gsp_Gpu",
+            "expected synthesized MLIL_CONST_DATA memcpy to recover full 8-char 'gsp::Gpu', got: "
+                << (gsp_sym ? gsp_sym->GetShortName() : "<none>"));
+
+  // Also test true separate out-of-order stores (cmdbuf[2], then cmdbuf[0], then cmdbuf[1] -> no memcpy folding):
+  std::vector<uint8_t> ooo2 = ooo;
+  // Swap insns +0x14 (str r2, [r6, #0x84]) with +0x18/+0x1C (ldr r1, [pc,#0x28]; str r1, [r6, #0x80]):
+  //   +0x10: str r3, [r6, #0x88]     (cmdbuf[2] FIRST!)
+  //   +0x14: ldr r1, [pc, #0x28]     (+0x14+8+0x28 = +0x44: 0x00050100)
+  //   +0x18: str r1, [r6, #0x80]     (cmdbuf[0] in between!)
+  //   +0x1C: str r2, [r6, #0x84]     (cmdbuf[1] AFTER cmdbuf[2]!)
+  put32(ooo2, 0x10, {0xE5863088U, 0xE59F1028U, 0xE5861080U, 0xE5862084U});
+  auto ooo2_view = make_view(ctr, base, ooo2);
+  ooo2_view->AddAutoSegment(0x00100100ULL, 0x100ULL, 0, 0, SegmentReadable | SegmentWritable);
+  ooo2_view->AddFunctionForAnalysis(ctr, base);
+  ooo2_view->UpdateAnalysisAndWait();
+  auto gsp_sym2 = ooo2_view->GetSymbolByAddress(0x00100100ULL);
+  CHECK_MSG(gsp_sym2 && gsp_sym2->GetShortName() == "g_ctr_srv_gsp_Gpu",
+            "expected separate out-of-order cmdbuf[2]/cmdbuf[1] stores to recover 'gsp::Gpu', got: "
+                << (gsp_sym2 ? gsp_sym2->GetShortName() : "<none>"));
 }
 
 TEST_CASE("Switch NX64 SVC wrappers and CMIF SFCI IPC annotation work end-to-end") {
@@ -347,6 +410,27 @@ TEST_CASE("Switch NX64 local PLT veneers resolve directly and annotate 64-bit pa
     if (tref.tag && tref.tag->GetData() == "CMIF cmd 0x2a") found_cmif = true;
   }
   CHECK_MSG(found_cmif, "expected 'CMIF cmd 0x2a' tag for 64-bit packed SFCI+ver1, hlil:\n" << hlil);
+
+  // Spot-check verified 3DS Horizon IPC command tables across APT, BOSS, AM:app, PTM, DSP, FS, FRD, CECD, AC.
+  using armgame::data::lookup_ctr_ipc_command;
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x0027)) == "CloseApplication");
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x003B)) == "CancelLibraryApplet");
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x0043)) == "NotifyToWait");
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x0044)) == "GetSharedFont");
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x0046)) == "Wrap");
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x0055)) == "SetScreenCapturePostPermission");
+  CHECK(std::string(lookup_ctr_ipc_command("apt:U", 0x0102)) == "CheckNew3DS");
+  CHECK(std::string(lookup_ctr_ipc_command("boss:U", 0x0009)) == "SetOptoutFlag");
+  CHECK(std::string(lookup_ctr_ipc_command("boss:U", 0x000B)) == "RegisterTask");
+  CHECK(std::string(lookup_ctr_ipc_command("boss:U", 0x001C)) == "StartTask");
+  CHECK(std::string(lookup_ctr_ipc_command("boss:U", 0x0027)) == "GetNsDataHeaderInfo");
+  CHECK(std::string(lookup_ctr_ipc_command("boss:U", 0x0028)) == "ReadNsData");
+  CHECK(std::string(lookup_ctr_ipc_command("am:app", 0x1008)) == "GetItemRights");
+  CHECK(std::string(lookup_ctr_ipc_command("ptm:u", 0x000F)) == "GetStepHistoryAll");
+  CHECK(std::string(lookup_ctr_ipc_command("ptm:s", 0x0818)) == "ConfigureNew3DSCPU");
+  CHECK(std::string(lookup_ctr_ipc_command("ptm:sysm", 0x0818)) == "ConfigureNew3DSCPU");
+  CHECK(std::string(lookup_ctr_ipc_command("dsp::DSP", 0x001F)) == "GetHeadphoneStatus");
+  CHECK(std::string(lookup_ctr_ipc_command("frd:u", 0x0032)) == "SetClientSdkVersion");
 }
 
 } // namespace

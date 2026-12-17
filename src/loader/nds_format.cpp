@@ -21,17 +21,6 @@ constexpr uint32_t kNitroMagicLe = 0x2106C0DEU;
 constexpr uint32_t kTwlMagicBe = 0xDEC01463U;
 constexpr uint32_t kTwlMagicLe = 0x6314C0DEU;
 
-std::string clean_ascii(const uint8_t* p, size_t n) {
-  std::string s;
-  s.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    if (p[i] == 0) break;
-    if (p[i] >= 0x20 && p[i] <= 0x7E) s.push_back(static_cast<char>(p[i]));
-  }
-  while (!s.empty() && s.back() == ' ') s.pop_back();
-  return s;
-}
-
 bool is_plausible_nds_vma(uint32_t addr) {
   // ITCM (0x01FF8000..0x02000000), Main RAM (0x02000000..0x03000000), WRAM/NWRAM (0x03000000..0x04000000)
   return (addr >= 0x01FF8000U && addr < 0x04000000U);
@@ -322,9 +311,11 @@ bool decompress_nds_static_image(std::vector<uint8_t>& buf, uint32_t ram_addr, u
   if (compressed_end == 0 || compressed_end <= ram_addr) return false;
   const size_t comp_len = static_cast<size_t>(compressed_end - ram_addr);
   if (comp_len < 8U || comp_len > buf.size()) return false;
+  // Uncompressed zero-footer: return false so the caller keeps zero-copy parent-view mapping.
+  if ((rd_u32_le(buf.data() + comp_len - 8U) & 0x00FFFFFFU) == 0U) return false;
   auto decomp = decompress_blz8(buf.data(), comp_len);
   if (!decomp) return false;
-  // Preserve any uncompressed tail after `compressed_static_end`!
+  // Preserve any uncompressed tail after `compressed_static_end`.
   if (comp_len < buf.size()) {
     decomp->insert(decomp->end(), buf.begin() + static_cast<std::ptrdiff_t>(comp_len), buf.end());
   }
@@ -376,6 +367,11 @@ std::vector<NdsAutoloadBlock> extract_nds_autoloads(std::vector<uint8_t>& buf, u
       cursor += sz;
       out.push_back(std::move(blk));
     }
+    // Reject any autoload block layout overlapping the autoload descriptor list [list_off, list_end_off).
+    if (blocks_off > list_off && blocks_off < list_end_off) return std::nullopt;
+    if (total_payload > 0 && blocks_off < list_end_off && blocks_off + total_payload > list_off) {
+      return std::nullopt;
+    }
     if (require_exact_span) {
       if (blocks_off < list_off && blocks_off + total_payload != list_off) return std::nullopt;
       if (blocks_off >= list_end_off && blocks_off + total_payload != buf.size()) return std::nullopt;
@@ -386,8 +382,9 @@ std::vector<NdsAutoloadBlock> extract_nds_autoloads(std::vector<uint8_t>& buf, u
   std::optional<std::vector<NdsAutoloadBlock>> parsed;
   if ((parsed = try_parse(12U, true)) || (parsed = try_parse(16U, true)) ||
       (parsed = try_parse(12U, false)) || (parsed = try_parse(16U, false))) {
-    // Truncate static Main RAM image at `blocks_off` when autoload blocks are packed at the tail.
-    if (blocks_off < buf.size()) {
+    // Only truncate static Main RAM image when autoload blocks are packed at the tail (after the list);
+    // never slice off the autoload list / static code when `blocks_off < list_off`.
+    if (blocks_off >= list_end_off && blocks_off < buf.size()) {
       buf.resize(blocks_off);
     }
     return std::move(*parsed);

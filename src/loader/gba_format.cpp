@@ -15,17 +15,6 @@ constexpr size_t kGbaMaxRomSize = 0x02000000; // 32 MiB
 constexpr size_t kGbaMaxMbSize = 0x00040000;  // 256 KiB
 constexpr uint16_t kNintendoLogoCrc = 0xCF56U;
 
-std::string clean_ascii(const uint8_t* p, size_t n) {
-  std::string s;
-  s.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    if (p[i] == 0) break;
-    if (p[i] >= 0x20 && p[i] <= 0x7E) s.push_back(static_cast<char>(p[i]));
-  }
-  while (!s.empty() && s.back() == ' ') s.pop_back();
-  return s;
-}
-
 bool is_known_other_magic(const uint8_t* d, size_t n) {
   if (n < 4) return false;
   if (std::memcmp(d, "\x7F" "ELF", 4) == 0) return true;

@@ -89,7 +89,9 @@ class NxHipcHeaderRenderer : public ConstantRenderer {
     }
 
     const uint64_t u64 = static_cast<uint64_t>(val);
-    if (u64 > 0xFFFFFFFFULL) return false;
+    // Accept both zero-extended and sign-extended 32-bit HIPC headers (e.g. exch_buf >= 8 sets bit 31).
+    const uint64_t hi = u64 >> 32;
+    if (hi != 0ULL && hi != 0xFFFFFFFFULL) return false;
     const uint32_t u = static_cast<uint32_t>(u64);
     const uint32_t msg_type = u & 0xFFFFU;
     const uint32_t send_stat = (u >> 16) & 0xFU;

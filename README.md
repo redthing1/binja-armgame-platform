@@ -7,7 +7,7 @@ Native loaders, ARM architectures, ABIs, OS platforms, analysis workflows, and c
 | GBA | `gba-arm`, `gba-thumb` | `GBA` (`.gba`, `.mb`) | ARMv4T/Thumb-1, base AAPCS, BIOS SWIs, veneers, switches, IRQ/DMA/pointer-table discovery, MMIO & VRAM/IWRAM/EWRAM mapping. |
 | NDS / DSi | `nds-arm9`, `nds-arm7` (`-thumb`) | `NDS ARM9`, `NDS ARM7` (`.nds`) | ARMv5TE/ARMv4T, ARM946E-S CP15 intrinsics, separate ARM9/ARM7 BIOS SWIs, BLZ-8, autoloads, DSi `arm9i`/`arm7i` + `MBK` NWRAM, overlays, IRQ/ctor discovery. |
 | 3DS | `ctr-arm11` (`-thumb`) | `3DS CXIEXE`, `3DS CRO0`, `3DSX` | ARMv6K + VFPv2, hard-float AAPCS-VFP, Horizon CTR SVCs, ARMCC PIC veneers, TLS/IPC service decode, `CTR_IPC_CMD` & `CTR_RESULT` rendering, multi-module CXI+CRS+CRO bundles. |
-| Switch | `nx-aarch64`, `nx-aarch32` (`-thumb`) | `Switch NSO0`, `Switch NRO0`, `Switch KIP1`, `Switch NXEXE` | Stock AArch64/ARMv7 hooks, Horizon NX SVCs, multi-NSO `rtld` cross-module linking, DWARF `.eh_frame`/`.ARM.exidx` discovery, CMIF/Domain/TIPC IPC tagging, `NX_RESULT` & `NX_HIPC_HDR` rendering. |
+| Switch | `nx-aarch64`, `nx-aarch32` (`-thumb`) | `Switch NSO0`, `Switch NRO0`, `Switch KIP1`, `Switch NXEXE` | Stock AArch64/ARMv7 hooks, `aapcs64`/`aapcs-vfp`, Horizon NX SVCs, multi-NSO `rtld` cross-module linking, DWARF `.eh_frame`/`.ARM.exidx` discovery, CMIF/Domain/TIPC IPC tagging, `NX_RESULT` & `NX_HIPC_HDR` rendering. |
 
 Architectures live in [src/arch](src/arch), calling conventions in [src/abi](src/abi), platforms in [src/platform](src/platform), native loaders in [src/loader](src/loader), hardware/service tables in [src/data](src/data), workflows in [src/analysis](src/analysis), and HLIL constant renderers in [src/render](src/render), with headless tests in [test](test).
 

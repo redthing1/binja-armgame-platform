@@ -275,6 +275,32 @@ bool is_ctr_cmdbuf_slot(const std::map<Variable, CtrPtrRole>& roles, const Varia
   return false;
 }
 
+bool is_ctr_cmdbuf_load(const std::map<Variable, CtrPtrRole>& roles,
+                        const MediumLevelILInstruction& expr, int64_t slot_byte_off) {
+  if (expr.operation == MLIL_LOAD) {
+    const auto addr = expr.GetSourceExpr<MLIL_LOAD>();
+    Variable lbase;
+    int64_t loff = 0;
+    if (decompose_ptr_offset(addr, lbase, loff) &&
+        is_ctr_cmdbuf_slot(roles, lbase, loff, false, 0, slot_byte_off)) {
+      return true;
+    }
+    if (auto c = eval_const(addr); c && is_ctr_cmdbuf_slot(roles, lbase, 0, true, *c, slot_byte_off)) {
+      return true;
+    }
+    return false;
+  }
+  if (expr.operation == MLIL_LOAD_STRUCT) {
+    Variable lbase;
+    int64_t inner_off = 0;
+    if (decompose_ptr_offset(expr.GetSourceExpr<MLIL_LOAD_STRUCT>(), lbase, inner_off)) {
+      const int64_t total_off = inner_off + expr.GetOffset<MLIL_LOAD_STRUCT>();
+      return is_ctr_cmdbuf_slot(roles, lbase, total_off, false, 0, slot_byte_off);
+    }
+  }
+  return false;
+}
+
 // Pass 1 for 3DS CTR: discover global CtrHandle -> service name mappings from srv:GetServiceHandle
 // (`0x00050100`), `svcConnectToPort("srv:")`, or existing `g_ctr_srv_*` symbols.
 void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Function>>& candidates,
@@ -329,8 +355,8 @@ void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Functio
     if (!fn) continue;
     auto mlil = fn->GetMediumLevelIL();
     if (!mlil) continue;
-    auto arch = fn->GetArchitecture();
     auto plat = fn->GetPlatform();
+    const FunctionArchLookup arches(fn);
 
     std::map<Variable, CtrPtrRole> roles;
     bool saw_get_service_hdr = false;
@@ -343,6 +369,7 @@ void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Functio
     const size_t n = mlil->GetInstructionCount();
     for (size_t i = 0; i < n; ++i) {
       const auto ins = mlil->GetInstruction(i);
+      Architecture* arch = arches.at(ins.address);
       update_ctr_ptr_roles(arch, ins, roles);
 
       // Direct `svcConnectToPort(&g_srvHandle, "srv:")` or `srvGetServiceHandle(&g_handle, "gsp::Gpu")`
@@ -380,26 +407,60 @@ void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Functio
             get_service_helpers.insert(fn->GetStart());
           }
         }
-        // Track `__builtin_strncpy` / `memcpy` writing the 8-byte service name into `cmdbuf[1]`.
+        // Track `__builtin_strncpy` / `memcpy` (including BN's synthesized `MLIL_CONST_DATA` copy)
+        // writing the 8-byte service name into `cmdbuf[1]`.
         if (is_call_like(ins.operation) && params.size() >= 2) {
           Variable base;
           int64_t off = 0;
           if (decompose_ptr_offset(params[0], base, off) &&
               is_ctr_cmdbuf_slot(roles, base, off, false, 0, 4)) {
-            if (auto c = eval_const(params[1])) {
-              if (auto s = read_ascii_service_name(view, *c, 9)) {
-                direct_svc_name = *s;
-                has_name_w0 = false;
-                name_w0 = 0;
-                name_w1 = 0;
-                name_len = 8;
+            std::optional<std::string> svc;
+            if (params[1].operation == MLIL_CONST_DATA) {
+              const auto [buf, builtin_type] = params[1].GetConstantData().ToDataBuffer();
+              (void)builtin_type;
+              const auto* p = static_cast<const uint8_t*>(buf.GetData());
+              const size_t lim = std::min<size_t>(buf.GetLength(), 8U);
+              std::string s;
+              bool ok = true;
+              for (size_t k = 0; k < lim; ++k) {
+                if (p[k] == 0) break;
+                if (p[k] < 0x20 || p[k] > 0x7E) {
+                  ok = false;
+                  break;
+                }
+                s.push_back(static_cast<char>(p[k]));
               }
+              if (ok && !s.empty()) svc = std::move(s);
+            } else if (auto c = eval_const(params[1])) {
+              svc = read_ascii_service_name(view, *c, 9);
+            }
+            if (svc) {
+              if (saw_send_sync) {
+                saw_get_service_hdr = false;
+                saw_send_sync = false;
+                out_handle_vars.clear();
+              }
+              direct_svc_name = *svc;
+              has_name_w0 = false;
+              name_w0 = 0;
+              name_w1 = 0;
+              name_len = 8;
             }
           }
         }
       }
 
       // Track writes to cmdbuf[0..3] for `srv:GetServiceHandle` (`0x00050100`) regardless of write order.
+      auto reset_srv_state = [&]() {
+        direct_svc_name.clear();
+        has_name_w0 = false;
+        name_w0 = 0;
+        name_w1 = 0;
+        name_len = 8;
+        saw_get_service_hdr = false;
+        saw_send_sync = false;
+        out_handle_vars.clear();
+      };
       Variable base;
       int64_t off = 0;
       MediumLevelILInstruction src;
@@ -409,42 +470,43 @@ void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Functio
         if (auto cval = eval_const(src)) {
           if (is_ctr_cmdbuf_slot(roles, base, off, is_caddr, caddr, 0)) {
             if (static_cast<uint32_t>(*cval) == kCtrSrvGetServiceHandleHdr) {
+              if (saw_send_sync) reset_srv_state();
               saw_get_service_hdr = true;
               saw_send_sync = false;
               out_handle_vars.clear();
             } else {
-              saw_get_service_hdr = false;
-              saw_send_sync = false;
-              out_handle_vars.clear();
+              reset_srv_state();
             }
           } else if (is_ctr_cmdbuf_slot(roles, base, off, is_caddr, caddr, 4)) {
+            if (saw_send_sync) reset_srv_state();
             direct_svc_name.clear();
             has_name_w0 = true;
             name_w0 = static_cast<uint32_t>(*cval);
-            name_w1 = (*cval >> 32) ? static_cast<uint32_t>(*cval >> 32) : 0U;
+            // Only overwrite cmdbuf[2] (`name_w1`) when a 64-bit store covers both slots;
+            // a 32-bit store to cmdbuf[1] must preserve any earlier out-of-order write to cmdbuf[2].
+            if (ins.size >= 8) {
+              name_w1 = static_cast<uint32_t>(*cval >> 32);
+            }
           } else if (is_ctr_cmdbuf_slot(roles, base, off, is_caddr, caddr, 8)) {
+            if (saw_send_sync) reset_srv_state();
             name_w1 = static_cast<uint32_t>(*cval);
           } else if (is_ctr_cmdbuf_slot(roles, base, off, is_caddr, caddr, 12)) {
+            if (saw_send_sync) reset_srv_state();
             name_len = static_cast<uint32_t>(*cval);
           }
         }
         // Store of returned handle (`cmdbuf[3]`) into global address!
-        if (saw_send_sync && is_caddr && src.operation == MLIL_VAR &&
-            out_handle_vars.count(src.GetSourceVariable())) {
+        const bool src_is_handle =
+            (src.operation == MLIL_VAR && out_handle_vars.count(src.GetSourceVariable()) != 0) ||
+            is_ctr_cmdbuf_load(roles, src, 12);
+        if (saw_send_sync && is_caddr && src_is_handle) {
           std::string svc = direct_svc_name;
           if (svc.empty() && has_name_w0) {
             svc = extract_service_name_from_words(name_w0, name_w1, name_len);
           }
           if (!svc.empty()) {
             register_handle(caddr, svc);
-            direct_svc_name.clear();
-            has_name_w0 = false;
-            name_w0 = 0;
-            name_w1 = 0;
-            name_len = 8;
-            saw_get_service_hdr = false;
-            saw_send_sync = false;
-            out_handle_vars.clear();
+            reset_srv_state();
           }
         }
       }
@@ -453,13 +515,8 @@ void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Functio
       if (saw_send_sync && ins.operation == MLIL_SET_VAR) {
         const auto dst = ins.GetDestVariable<MLIL_SET_VAR>();
         const auto s = ins.GetSourceExpr<MLIL_SET_VAR>();
-        if (s.operation == MLIL_LOAD) {
-          Variable lbase;
-          int64_t loff = 0;
-          if (decompose_ptr_offset(s.GetSourceExpr<MLIL_LOAD>(), lbase, loff) &&
-              is_ctr_cmdbuf_slot(roles, lbase, loff, false, 0, 12)) {
-            out_handle_vars.insert(dst);
-          }
+        if (is_ctr_cmdbuf_load(roles, s, 12)) {
+          out_handle_vars.insert(dst);
         } else if (s.operation == MLIL_VAR && out_handle_vars.count(s.GetSourceVariable())) {
           out_handle_vars.insert(dst);
         }
@@ -504,8 +561,9 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
                            const std::set<uint64_t>& send_sync_helpers,
                            const std::unordered_map<uint64_t, std::string>& handle_map) {
   clear_auto_ipc_tags(fn);
-  auto arch = fn->GetArchitecture();
+  auto fn_arch = fn->GetArchitecture();
   auto plat = fn->GetPlatform();
+  const FunctionArchLookup arches(fn);
   std::map<Variable, CtrPtrRole> roles;
   std::map<Variable, std::string> var_service;
   bool calls_send_sync = false;
@@ -513,6 +571,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
 
   struct PendingHeader {
     uint64_t addr = 0;
+    Architecture* arch = nullptr;
     uint32_t hdr = 0;
     size_t idx = 0;
   };
@@ -522,6 +581,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
   const size_t n = mlil->GetInstructionCount();
   for (size_t i = 0; i < n; ++i) {
     const auto ins = mlil->GetInstruction(i);
+    Architecture* arch = arches.at(ins.address);
     update_ctr_ptr_roles(arch, ins, roles);
 
     // Track variables loaded from known global service handles (`r0 = *g_ctr_srv_gsp_Gpu`).
@@ -582,7 +642,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
     const uint32_t norm = (hdr >> 6) & 0x3FU;
     const uint32_t trans = hdr & 0x3FU;
     if (cmd_id == 0 || reserved != 0 || (norm + trans) > 63U) continue;
-    headers.push_back({ins.address, hdr, i});
+    headers.push_back({ins.address, arch, hdr, i});
   }
 
   if (!calls_send_sync || headers.empty()) return;
@@ -616,7 +676,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
       oss << "CTR IPC 0x" << std::hex << std::setw(4) << std::setfill('0') << cmd_id << std::dec
           << " (" << norm << ", " << trans << ")";
     }
-    add_ipc_tag(view, fn, arch, h.addr, oss.str());
+    add_ipc_tag(view, fn, h.arch ? h.arch : fn_arch.GetPtr(), h.addr, oss.str());
   }
 }
 
@@ -626,8 +686,13 @@ bool is_sfci_magic(uint64_t val) {
 
 void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunction> mlil) {
   clear_auto_ipc_tags(fn);
-  auto arch = fn->GetArchitecture();
+  auto fn_arch = fn->GetArchitecture();
   auto plat = fn->GetPlatform();
+  const FunctionArchLookup arches(fn);
+  const bool nx64 = is_nx64_platform(plat);
+  auto arch_at = [&](uint64_t addr) -> Architecture* {
+    return nx64 ? fn_arch.GetPtr() : arches.at(addr);
+  };
 
   struct ConstStore {
     size_t idx = 0;
@@ -657,6 +722,7 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
   const size_t n = mlil->GetInstructionCount();
   for (size_t i = 0; i < n; ++i) {
     const auto ins = mlil->GetInstruction(i);
+    Architecture* arch = arch_at(ins.address);
 
     // Track `__nx_get_tls` / `__nx32_get_tls` for FW 12+ TIPC detection.
     if (ins.operation == MLIL_INTRINSIC) {
@@ -795,13 +861,13 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
       std::ostringstream oss;
       oss << "CMIF cmd 0x" << std::hex << *cmd_id;
       if (is_domain) oss << " (Domain)";
-      add_ipc_tag(view, fn, arch, site.addr, oss.str());
+      add_ipc_tag(view, fn, arch_at(site.addr), site.addr, oss.str());
     } else if (calls_send_sync) {
-      add_ipc_tag(view, fn, arch, site.addr, is_domain ? "CMIF request (Domain)" : "CMIF request");
+      add_ipc_tag(view, fn, arch_at(site.addr), site.addr, is_domain ? "CMIF request (Domain)" : "CMIF request");
     }
   }
   if (calls_send_sync && sfci_sites.empty() && !reg_sfci_addrs.empty()) {
-    add_ipc_tag(view, fn, arch, reg_sfci_addrs.front(), "CMIF request");
+    add_ipc_tag(view, fn, arch_at(reg_sfci_addrs.front()), reg_sfci_addrs.front(), "CMIF request");
   }
 
   // FW 12+ TIPC requests (only when no CMIF `"SFCI"` was emitted and function invokes SendSyncRequest).
@@ -809,11 +875,11 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
     for (const auto& [taddr, hdr0] : tipc_hdr_writes) {
       const uint32_t typ = hdr0 & 0xFFFFU;
       if (typ == 15U) {
-        add_ipc_tag(view, fn, arch, taddr, "TIPC Close");
+        add_ipc_tag(view, fn, arch_at(taddr), taddr, "TIPC Close");
       } else if (typ >= 16U && typ < 0x1000U) {
         std::ostringstream oss;
         oss << "TIPC cmd 0x" << std::hex << (typ - 16U);
-        add_ipc_tag(view, fn, arch, taddr, oss.str());
+        add_ipc_tag(view, fn, arch_at(taddr), taddr, oss.str());
       }
     }
   }
@@ -830,12 +896,13 @@ bool has_auto_ipc_tag(Function* fn) {
 }
 
 bool raw_function_may_use_ipc(BinaryView* view, Function* fn, bool is_ctr, bool is_nx64) {
-  auto arch = fn->GetArchitecture();
-  if (!arch) return false;
-  const bool is_thumb = !is_nx64 && arch->GetName().find("thumb") != std::string::npos;
+  auto fn_arch = fn->GetArchitecture();
+  if (!fn_arch) return false;
 
   for (const auto& bb : fn->GetBasicBlocks()) {
     if (!bb || bb->GetLength() == 0) continue;
+    Architecture* bb_arch = bb->GetArchitecture() ? bb->GetArchitecture().GetPtr() : fn_arch.GetPtr();
+    const bool is_thumb = !is_nx64 && bb_arch->GetName().find("thumb") != std::string::npos;
     DataBuffer buf = view->ReadBuffer(bb->GetStart(), static_cast<size_t>(bb->GetLength()));
     const auto* p = static_cast<const uint8_t*>(buf.GetData());
     const size_t n = buf.GetLength();
@@ -859,6 +926,8 @@ bool raw_function_may_use_ipc(BinaryView* view, Function* fn, bool is_ctr, bool 
       for (size_t off = 0; off + 4 <= n; off += 4) {
         const uint32_t w = rd_u32_le(p + off);
         if (w == 0xD40003E1U || w == 0xD4000421U || w == 0xD4000441U) return true;
+        // `mrs xN, tpidrro_el0` (0xD53BD060 | Rt): catches TLS-based CMIF/Domain/TIPC even when "SFCI" is in .rodata.
+        if ((w & 0xFFFFFFE0U) == 0xD53BD060U) return true;
         if ((w & 0x1F800000U) == 0x12800000U) {
           const uint32_t imm16 = (w >> 5) & 0xFFFFU;
           if (imm16 == 0x4653U || imm16 == 0x4943U) return true;
@@ -872,6 +941,8 @@ bool raw_function_may_use_ipc(BinaryView* view, Function* fn, bool is_ctr, bool 
           if (hw0 == 0xDF1FU || hw0 == 0xDF21U || hw0 == 0xDF22U) return true;
           if (off + 4 <= n) {
             const uint16_t hw1 = rd_u16_le(p + off + 2);
+            // Thumb-2 `mrc p15, #0, rN, c13, c0, #3` (`__nx32_get_tls`).
+            if (hw0 == 0xEE1DU && (hw1 & 0x0FFFU) == 0x0F70U) return true;
             // Thumb-2 `movw`/`movt` immediate construction of "SFCI" halves (`0x4653` / `0x4943`).
             if ((hw0 & 0xFB70U) == 0xF240U && (hw1 & 0x8000U) == 0U) {
               const uint32_t imm16 = ((static_cast<uint32_t>(hw0 & 0xFU) << 12) |
@@ -890,6 +961,8 @@ bool raw_function_may_use_ipc(BinaryView* view, Function* fn, bool is_ctr, bool 
           if (cond != 0xFU) {
             const uint32_t low28 = w & 0x0FFFFFFFU;
             if (low28 == 0x0F00001FU || low28 == 0x0F000021U || low28 == 0x0F000022U) return true;
+            // ARM `mrc p15, #0, rN, c13, c0, #3` (`__nx32_get_tls`).
+            if ((w & 0x0FFF0FFFU) == 0x0E1D0F70U) return true;
             if ((w & 0x0FB00000U) == 0x03000000U) {
               const uint32_t imm16 = (((w >> 16) & 0xFU) << 12) | (w & 0xFFFU);
               if (imm16 == 0x4653U || imm16 == 0x4943U) return true;
@@ -1043,6 +1116,34 @@ void run_ipc_annotate(Ref<AnalysisContext> ctx) {
       if (!is_ipc_sym) continue;
       for (const auto& ref : view->GetCodeReferences(sym->GetAddress())) {
         add_candidate(ref.func);
+      }
+    }
+
+    // For Switch NX, also scan read-only data sections for `"SFCI"` literals referenced via `adrp+ldr`
+    // so stack-staged proxy functions without inline `svc` or `movz` are still discovered.
+    if (!is_ctr) {
+      constexpr size_t kChunk = 64 * 1024;
+      std::vector<uint8_t> ro_buf;
+      size_t ro_scanned = 0;
+      for (const auto& sec : view->GetSections()) {
+        if (!sec || sec->GetSemantics() != ReadOnlyDataSectionSemantics) continue;
+        const uint64_t sec_start = sec->GetStart();
+        const uint64_t sec_end = sec->GetEnd();
+        for (uint64_t off = sec_start; off < sec_end && ro_scanned < (32U * 1024U * 1024U); off += kChunk) {
+          const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk + 4, sec_end - off));
+          ro_buf.resize(want);
+          const size_t got = view->Read(ro_buf.data(), off, want);
+          if (got < 4) break;
+          const size_t limit = std::min<size_t>(got - 4, kChunk);
+          ro_scanned += limit;
+          for (size_t i = 0; i <= limit; i += 4) {
+            if (rd_u32_le(ro_buf.data() + i) == kCmifMagicSfci) {
+              for (const auto& ref : view->GetCodeReferences(off + i)) {
+                add_candidate(ref.func);
+              }
+            }
+          }
+        }
       }
     }
 
