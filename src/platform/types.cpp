@@ -1,5 +1,6 @@
 #include "platform/types.hpp"
 
+#include <initializer_list>
 #include <string>
 
 #include "analysis/metadata.hpp"
@@ -15,9 +16,78 @@ void define_if_missing(BinaryView* view, const std::string& id, const std::strin
   view->DefineType(id, QualifiedName(name), std::move(type));
 }
 
+void import_syscalls_types(BinaryView* view, std::initializer_list<const char*> names) {
+  if (!view) return;
+  auto plat = view->GetDefaultPlatform();
+  if (!plat) return;
+  auto libs = plat->GetTypeLibrariesByName("SYSCALLS");
+  if (libs.empty() || !libs[0]) return;
+  Ref<TypeLibrary> lib = libs[0];
+  for (const char* name : names) {
+    QualifiedName qn(name);
+    if (!view->GetTypeByName(qn)) {
+      view->ImportTypeLibraryType(lib, qn);
+    }
+  }
+}
+
 void init_view_state(BinaryView* view) {
   armgame::analysis::ensure_context_generation(view);
-  armgame::analysis::ensure_edit_notification(view);
+}
+
+void define_nx_common_ipc_types(BinaryView* view) {
+  auto u8 = Type::IntegerType(1, false);
+  auto u16 = Type::IntegerType(2, false);
+  auto u32 = Type::IntegerType(4, false);
+
+  define_if_missing(view, "nx.NxHipcHeader", "NxHipcHeader", u32);
+  auto hdrRef = Type::NamedType(
+      new NamedTypeReference(TypedefNamedTypeClass, "nx.NxHipcHeader", QualifiedName("NxHipcHeader")));
+
+  StructureBuilder ipcBuf;
+  ipcBuf.AddMemberAtOffset(hdrRef, "header", 0x00);
+  ipcBuf.AddMemberAtOffset(Type::ArrayType(u32, 63), "data", 0x04);
+  ipcBuf.SetWidth(0x100);
+  define_if_missing(view, "nx.NxIpcMessageBuf", "NxIpcMessageBuf", Type::StructureType(ipcBuf.Finalize()));
+
+  define_if_missing(view, "nx.NxHipcHeader1", "NxHipcHeader1", u32);
+  define_if_missing(view, "nx.NxHipcSpecialHeader", "NxHipcSpecialHeader", u32);
+
+  StructureBuilder cmifIn;
+  cmifIn.AddMemberAtOffset(u32, "magic", 0x00);
+  cmifIn.AddMemberAtOffset(u32, "version", 0x04);
+  cmifIn.AddMemberAtOffset(u32, "cmd_id", 0x08);
+  cmifIn.AddMemberAtOffset(u32, "token", 0x0C);
+  cmifIn.SetWidth(0x10);
+  define_if_missing(view, "nx.NxCmifInHeader", "NxCmifInHeader", Type::StructureType(cmifIn.Finalize()));
+
+  Ref<Type> nxResRef = u32;
+  if (view->GetTypeByName(QualifiedName("NxResult"))) {
+    nxResRef = Type::NamedType(view, QualifiedName("NxResult"));
+  }
+  StructureBuilder cmifOut;
+  cmifOut.AddMemberAtOffset(u32, "magic", 0x00);
+  cmifOut.AddMemberAtOffset(u32, "version", 0x04);
+  cmifOut.AddMemberAtOffset(nxResRef, "result", 0x08);
+  cmifOut.AddMemberAtOffset(u32, "token", 0x0C);
+  cmifOut.SetWidth(0x10);
+  define_if_missing(view, "nx.NxCmifOutHeader", "NxCmifOutHeader", Type::StructureType(cmifOut.Finalize()));
+
+  StructureBuilder domIn;
+  domIn.AddMemberAtOffset(u8, "type", 0x00);
+  domIn.AddMemberAtOffset(u8, "num_in_objects", 0x01);
+  domIn.AddMemberAtOffset(u16, "data_size", 0x02);
+  domIn.AddMemberAtOffset(u32, "object_id", 0x04);
+  domIn.AddMemberAtOffset(u32, "padding", 0x08);
+  domIn.AddMemberAtOffset(u32, "token", 0x0C);
+  domIn.SetWidth(0x10);
+  define_if_missing(view, "nx.NxCmifDomainInHeader", "NxCmifDomainInHeader", Type::StructureType(domIn.Finalize()));
+
+  StructureBuilder domOut;
+  domOut.AddMemberAtOffset(u32, "num_out_objects", 0x00);
+  domOut.AddMemberAtOffset(Type::ArrayType(u32, 3), "padding", 0x04);
+  domOut.SetWidth(0x10);
+  define_if_missing(view, "nx.NxCmifDomainOutHeader", "NxCmifDomainOutHeader", Type::StructureType(domOut.Finalize()));
 }
 
 } // namespace
@@ -25,12 +95,16 @@ void init_view_state(BinaryView* view) {
 void define_gba_types(BinaryView* view) {
   if (!view) return;
   init_view_state(view);
+  import_syscalls_types(view, {"BiosDivOut", "GbaBgAffineSrc", "GbaBgAffineDst",
+                               "GbaObjAffineSrc", "GbaObjAffineDst", "GbaBitUnPackParam",
+                               "GbaMultiBootParam"});
+
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
-  auto i16 = Type::IntegerType(2, true);
-  auto i32 = Type::IntegerType(4, true);
   auto ch = Type::IntegerType(1, true);
+
+  define_if_missing(view, "gba.GbaIrqMask", "GbaIrqMask", u16);
 
   StructureBuilder hdr;
   hdr.AddMemberAtOffset(u32, "entry_branch", 0x00);
@@ -47,52 +121,115 @@ void define_gba_types(BinaryView* view) {
   hdr.AddMemberAtOffset(u16, "reserved_be", 0xBE);
   hdr.SetWidth(0xC0);
   define_if_missing(view, "gba.GbaRomHeader", "GbaRomHeader", Type::StructureType(hdr.Finalize()));
-
-  StructureBuilder bg_src;
-  bg_src.AddMemberAtOffset(i32, "tex_x", 0x00);
-  bg_src.AddMemberAtOffset(i32, "tex_y", 0x04);
-  bg_src.AddMemberAtOffset(i16, "scr_x", 0x08);
-  bg_src.AddMemberAtOffset(i16, "scr_y", 0x0A);
-  bg_src.AddMemberAtOffset(i16, "sx", 0x0C);
-  bg_src.AddMemberAtOffset(i16, "sy", 0x0E);
-  bg_src.AddMemberAtOffset(u16, "alpha", 0x10);
-  bg_src.SetWidth(0x14);
-  define_if_missing(view, "gba.GbaBgAffineSrc", "GbaBgAffineSrc", Type::StructureType(bg_src.Finalize()));
-
-  StructureBuilder bg_dst;
-  bg_dst.AddMemberAtOffset(i16, "pa", 0x00);
-  bg_dst.AddMemberAtOffset(i16, "pb", 0x02);
-  bg_dst.AddMemberAtOffset(i16, "pc", 0x04);
-  bg_dst.AddMemberAtOffset(i16, "pd", 0x06);
-  bg_dst.AddMemberAtOffset(i32, "dx", 0x08);
-  bg_dst.AddMemberAtOffset(i32, "dy", 0x0C);
-  bg_dst.SetWidth(0x10);
-  define_if_missing(view, "gba.GbaBgAffineDst", "GbaBgAffineDst", Type::StructureType(bg_dst.Finalize()));
-
-  StructureBuilder unpack;
-  unpack.AddMemberAtOffset(u16, "src_len", 0x00);
-  unpack.AddMemberAtOffset(u8, "src_bit_width", 0x02);
-  unpack.AddMemberAtOffset(u8, "dst_bit_width", 0x03);
-  unpack.AddMemberAtOffset(u32, "data_offset_and_zero_flag", 0x04);
-  unpack.SetWidth(0x08);
-  define_if_missing(view, "gba.GbaBitUnPackParam", "GbaBitUnPackParam", Type::StructureType(unpack.Finalize()));
 }
 
 void define_nds_types(BinaryView* view) {
   if (!view) return;
   init_view_state(view);
+  import_syscalls_types(view, {"BiosDivOut", "NdsBitUnPackParam"});
+
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
+  auto ch = Type::IntegerType(1, true);
   auto ptr = Type::PointerType(4, Type::VoidType());
 
-  StructureBuilder unpack;
-  unpack.AddMemberAtOffset(u16, "src_len", 0x00);
-  unpack.AddMemberAtOffset(u8, "src_bit_width", 0x02);
-  unpack.AddMemberAtOffset(u8, "dst_bit_width", 0x03);
-  unpack.AddMemberAtOffset(u32, "data_offset_and_zero_flag", 0x04);
-  unpack.SetWidth(0x08);
-  define_if_missing(view, "nds.NdsBitUnPackParam", "NdsBitUnPackParam", Type::StructureType(unpack.Finalize()));
+  define_if_missing(view, "nds.NdsIrqMask", "NdsIrqMask", u32);
+  define_if_missing(view, "nds.NdsGxPackedCmd", "NdsGxPackedCmd", u32);
+
+  StructureBuilder hdr;
+  hdr.AddMemberAtOffset(Type::ArrayType(ch, 12), "game_title", 0x00);
+  hdr.AddMemberAtOffset(Type::ArrayType(ch, 4), "game_code", 0x0C);
+  hdr.AddMemberAtOffset(Type::ArrayType(ch, 2), "maker_code", 0x10);
+  hdr.AddMemberAtOffset(u8, "unit_code", 0x12);
+  hdr.AddMemberAtOffset(u8, "encryption_seed", 0x13);
+  hdr.AddMemberAtOffset(u8, "device_capacity", 0x14);
+  hdr.AddMemberAtOffset(Type::ArrayType(u8, 7), "reserved_15", 0x15);
+  hdr.AddMemberAtOffset(u8, "dsi_flags", 0x1C);
+  hdr.AddMemberAtOffset(u8, "nds_region", 0x1D);
+  hdr.AddMemberAtOffset(u8, "rom_version", 0x1E);
+  hdr.AddMemberAtOffset(u8, "autostart", 0x1F);
+  hdr.AddMemberAtOffset(u32, "arm9_rom_offset", 0x20);
+  hdr.AddMemberAtOffset(ptr, "arm9_entry_address", 0x24);
+  hdr.AddMemberAtOffset(ptr, "arm9_ram_address", 0x28);
+  hdr.AddMemberAtOffset(u32, "arm9_size", 0x2C);
+  hdr.AddMemberAtOffset(u32, "arm7_rom_offset", 0x30);
+  hdr.AddMemberAtOffset(ptr, "arm7_entry_address", 0x34);
+  hdr.AddMemberAtOffset(ptr, "arm7_ram_address", 0x38);
+  hdr.AddMemberAtOffset(u32, "arm7_size", 0x3C);
+  hdr.AddMemberAtOffset(u32, "fnt_offset", 0x40);
+  hdr.AddMemberAtOffset(u32, "fnt_size", 0x44);
+  hdr.AddMemberAtOffset(u32, "fat_offset", 0x48);
+  hdr.AddMemberAtOffset(u32, "fat_size", 0x4C);
+  hdr.AddMemberAtOffset(u32, "arm9_overlay_offset", 0x50);
+  hdr.AddMemberAtOffset(u32, "arm9_overlay_size", 0x54);
+  hdr.AddMemberAtOffset(u32, "arm7_overlay_offset", 0x58);
+  hdr.AddMemberAtOffset(u32, "arm7_overlay_size", 0x5C);
+  hdr.AddMemberAtOffset(u32, "port_40001a4_normal", 0x60);
+  hdr.AddMemberAtOffset(u32, "port_40001a4_key1", 0x64);
+  hdr.AddMemberAtOffset(u32, "icon_banner_offset", 0x68);
+  hdr.AddMemberAtOffset(u16, "secure_area_crc", 0x6C);
+  hdr.AddMemberAtOffset(u16, "secure_area_delay", 0x6E);
+  hdr.AddMemberAtOffset(ptr, "arm9_autoload_hook", 0x70);
+  hdr.AddMemberAtOffset(ptr, "arm7_autoload_hook", 0x74);
+  hdr.AddMemberAtOffset(Type::ArrayType(u8, 8), "secure_area_disable", 0x78);
+  hdr.AddMemberAtOffset(u32, "total_rom_size", 0x80);
+  hdr.AddMemberAtOffset(u32, "rom_header_size", 0x84);
+  hdr.AddMemberAtOffset(u32, "arm9_module_params_offset", 0x88);
+  hdr.AddMemberAtOffset(u32, "arm7_module_params_offset", 0x8C);
+  hdr.AddMemberAtOffset(Type::ArrayType(u8, 156), "nintendo_logo", 0xC0);
+  hdr.AddMemberAtOffset(u16, "nintendo_logo_crc", 0x15C);
+  hdr.AddMemberAtOffset(u16, "header_crc", 0x15E);
+  hdr.SetWidth(0x160);
+  define_if_missing(view, "nds.NdsRomHeader", "NdsRomHeader", Type::StructureType(hdr.Finalize()));
+
+  StructureBuilder mp;
+  mp.AddMemberAtOffset(ptr, "autoload_list_start", 0x00);
+  mp.AddMemberAtOffset(ptr, "autoload_list_end", 0x04);
+  mp.AddMemberAtOffset(ptr, "autoload_start", 0x08);
+  mp.AddMemberAtOffset(ptr, "static_bss_start", 0x0C);
+  mp.AddMemberAtOffset(ptr, "static_bss_end", 0x10);
+  mp.AddMemberAtOffset(u32, "compressed_static_end", 0x14);
+  mp.AddMemberAtOffset(u32, "sdk_version_id", 0x18);
+  mp.AddMemberAtOffset(u32, "nitro_code_be", 0x1C);
+  mp.AddMemberAtOffset(u32, "nitro_code_le", 0x20);
+  mp.SetWidth(0x24);
+  define_if_missing(view, "nds.NdsModuleParams", "NdsModuleParams", Type::StructureType(mp.Finalize()));
+
+  StructureBuilder mp7;
+  mp7.AddMemberAtOffset(ptr, "autoload_list_start", 0x00);
+  mp7.AddMemberAtOffset(ptr, "autoload_list_end", 0x04);
+  mp7.AddMemberAtOffset(ptr, "autoload_start", 0x08);
+  mp7.AddMemberAtOffset(ptr, "static_bss_start", 0x0C);
+  mp7.AddMemberAtOffset(ptr, "static_bss_end", 0x10);
+  mp7.AddMemberAtOffset(u32, "compressed_static_end", 0x14);
+  mp7.SetWidth(0x18);
+  define_if_missing(view, "nds.NdsArm7ModuleParams", "NdsArm7ModuleParams", Type::StructureType(mp7.Finalize()));
+
+  StructureBuilder dbi;
+  dbi.AddMemberAtOffset(ptr, "ltd_autoload_list_start", 0x00);
+  dbi.AddMemberAtOffset(ptr, "ltd_autoload_list_end", 0x04);
+  dbi.AddMemberAtOffset(ptr, "ltd_autoload_start", 0x08);
+  dbi.AddMemberAtOffset(u32, "compressed_static_end", 0x0C);
+  dbi.AddMemberAtOffset(u32, "twl_code_be", 0x10);
+  dbi.AddMemberAtOffset(u32, "twl_code_le", 0x14);
+  dbi.SetWidth(0x18);
+  define_if_missing(view, "nds.NdsDsiBuildInfo", "NdsDsiBuildInfo", Type::StructureType(dbi.Finalize()));
+
+  StructureBuilder al;
+  al.AddMemberAtOffset(ptr, "vma", 0x00);
+  al.AddMemberAtOffset(u32, "size", 0x04);
+  al.AddMemberAtOffset(u32, "bss_size", 0x08);
+  al.SetWidth(0x0C);
+  define_if_missing(view, "nds.NdsAutoloadEntry", "NdsAutoloadEntry", Type::StructureType(al.Finalize()));
+
+  StructureBuilder al16;
+  al16.AddMemberAtOffset(ptr, "vma", 0x00);
+  al16.AddMemberAtOffset(u32, "size", 0x04);
+  al16.AddMemberAtOffset(ptr, "static_init_table", 0x08);
+  al16.AddMemberAtOffset(u32, "bss_size", 0x0C);
+  al16.SetWidth(0x10);
+  define_if_missing(view, "nds.NdsTwlAutoloadEntry", "NdsTwlAutoloadEntry", Type::StructureType(al16.Finalize()));
 
   StructureBuilder ovl;
   ovl.AddMemberAtOffset(u32, "overlay_id", 0x00);
@@ -110,6 +247,8 @@ void define_nds_types(BinaryView* view) {
 void define_ctr_types(BinaryView* view) {
   if (!view) return;
   init_view_state(view);
+  import_syscalls_types(view, {"CtrResult", "CtrHandle"});
+
   auto u32 = Type::IntegerType(4, false);
 
   define_if_missing(view, "ctr.CtrIpcHeader", "CtrIpcHeader", u32);
@@ -148,6 +287,8 @@ void define_ctr_types(BinaryView* view) {
 void define_nx64_types(BinaryView* view) {
   if (!view) return;
   init_view_state(view);
+  import_syscalls_types(view, {"NxResult", "NxHandle"});
+
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
@@ -155,26 +296,12 @@ void define_nx64_types(BinaryView* view) {
   auto i64 = Type::IntegerType(8, true);
   auto ptr = Type::PointerType(8, Type::VoidType());
 
-  define_if_missing(view, "nx.NxHipcHeader", "NxHipcHeader", u32);
-
-  StructureBuilder cmifIn;
-  cmifIn.AddMemberAtOffset(u32, "magic", 0x00);
-  cmifIn.AddMemberAtOffset(u32, "version", 0x04);
-  cmifIn.AddMemberAtOffset(u32, "cmd_id", 0x08);
-  cmifIn.AddMemberAtOffset(u32, "token", 0x0C);
-  cmifIn.SetWidth(0x10);
-  define_if_missing(view, "nx.NxCmifInHeader", "NxCmifInHeader", Type::StructureType(cmifIn.Finalize()));
-
-  StructureBuilder cmifOut;
-  cmifOut.AddMemberAtOffset(u32, "magic", 0x00);
-  cmifOut.AddMemberAtOffset(u32, "version", 0x04);
-  cmifOut.AddMemberAtOffset(u32, "result", 0x08);
-  cmifOut.AddMemberAtOffset(u32, "token", 0x0C);
-  cmifOut.SetWidth(0x10);
-  define_if_missing(view, "nx.NxCmifOutHeader", "NxCmifOutHeader", Type::StructureType(cmifOut.Finalize()));
+  define_nx_common_ipc_types(view);
+  auto ipcBufRef = Type::NamedType(
+      new NamedTypeReference(StructNamedTypeClass, "nx.NxIpcMessageBuf", QualifiedName("NxIpcMessageBuf")));
 
   StructureBuilder tlr;
-  tlr.AddMemberAtOffset(Type::ArrayType(u32, 0x40), "ipc_msg_buf", 0x00);
+  tlr.AddMemberAtOffset(ipcBufRef, "ipc_msg_buf", 0x00);
   tlr.AddMemberAtOffset(u16, "disable_counter", 0x100);
   tlr.AddMemberAtOffset(u16, "interrupt_flag", 0x102);
   tlr.AddMemberAtOffset(Type::ArrayType(u8, 0x7C), "reserved", 0x104);
@@ -203,16 +330,20 @@ void define_nx64_types(BinaryView* view) {
 void define_nx32_types(BinaryView* view) {
   if (!view) return;
   init_view_state(view);
+  import_syscalls_types(view, {"NxResult", "NxHandle"});
+
   auto u8 = Type::IntegerType(1, false);
   auto u16 = Type::IntegerType(2, false);
   auto u32 = Type::IntegerType(4, false);
   auto u64 = Type::IntegerType(8, false);
   auto ptr = Type::PointerType(4, Type::VoidType());
 
-  define_if_missing(view, "nx.NxHipcHeader", "NxHipcHeader", u32);
+  define_nx_common_ipc_types(view);
+  auto ipcBufRef = Type::NamedType(
+      new NamedTypeReference(StructNamedTypeClass, "nx.NxIpcMessageBuf", QualifiedName("NxIpcMessageBuf")));
 
   StructureBuilder tlr;
-  tlr.AddMemberAtOffset(Type::ArrayType(u32, 0x40), "ipc_msg_buf", 0x00);
+  tlr.AddMemberAtOffset(ipcBufRef, "ipc_msg_buf", 0x00);
   tlr.AddMemberAtOffset(u16, "disable_counter", 0x100);
   tlr.AddMemberAtOffset(u16, "interrupt_flag", 0x102);
   tlr.AddMemberAtOffset(Type::ArrayType(u8, 0x7C), "reserved", 0x104);
@@ -257,7 +388,11 @@ bool register_platform_type_activity(Workflow* moduleWorkflow) {
   auto act = moduleWorkflow->RegisterActivity(
       R"({"name":"analysis.armgame.platformTypes","title":"Define ARM Game Platform Types","role":"action"})",
       [](Ref<AnalysisContext> ctx) {
-        define_platform_types_for_view(ctx->GetBinaryView());
+        auto view = ctx->GetBinaryView();
+        define_platform_types_for_view(view);
+        if (view && armgame::analysis::is_armgame_platform(view->GetDefaultPlatform())) {
+          armgame::analysis::ensure_edit_notification(view);
+        }
       });
   return act && moduleWorkflow->Insert("core.module.update", "analysis.armgame.platformTypes");
 }

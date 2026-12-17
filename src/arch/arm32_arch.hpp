@@ -59,6 +59,19 @@ class ArmGameArchitecture : public BinaryNinja::Architecture {
                           std::vector<BinaryNinja::InstructionTextToken>& result) override;
   bool GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
                                 BinaryNinja::LowLevelILFunction& il) override;
+
+  bool CanAssemble() override;
+  bool Assemble(const std::string& code, uint64_t addr, BinaryNinja::DataBuffer& result,
+                std::string& errors) override;
+  bool IsNeverBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) override;
+  bool IsAlwaysBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) override;
+  bool IsInvertBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) override;
+  bool IsSkipAndReturnZeroPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) override;
+  bool IsSkipAndReturnValuePatchAvailable(const uint8_t* data, uint64_t addr, size_t len) override;
+  bool ConvertToNop(uint8_t* data, uint64_t addr, size_t len) override;
+  bool AlwaysBranch(uint8_t* data, uint64_t addr, size_t len) override;
+  bool InvertBranch(uint8_t* data, uint64_t addr, size_t len) override;
+  bool SkipAndReturnValue(uint8_t* data, uint64_t addr, size_t len, uint64_t value) override;
 };
 
 } // namespace armgame

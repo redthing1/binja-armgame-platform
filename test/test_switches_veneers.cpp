@@ -213,4 +213,55 @@ TEST_CASE("GCC __gnu_thumb1_case_uqi recovers Pass-1 CFG, table DataVar, and HLI
             "missing case/default constants in HLIL:\n" << hlil);
 }
 
+TEST_CASE("Thumb-1 inline ldrb+add pc jump table and NDS7 BIOS_CustomHalt 1-arg vs 3-arg wrapper distinction") {
+  // 1. Inline Thumb-1 `ldrb r1,[r1,r0]; lsls r1,#1; add pc, r1` jump table!
+  auto gbaThumb = Platform::GetByName("gba-thumb");
+  REQUIRE(gbaThumb != nullptr);
+  const uint64_t base = 0x08000000;
+  std::vector<uint8_t> code(0x60, 0);
+  // +0x00: cmp r0, #2 (2802)
+  // +0x02: bhi +0x1E (pc=0x06, delta=0x18 => imm8=12 => D80C)
+  // +0x04: adr r1, #0x04 ((0x04+4)&~3 + 4 = 0x0C => A101)
+  // +0x06: ldrb r1, [r1, r0] (5C09)
+  // +0x08: lsls r1, r1, #1 (0049)
+  // +0x0A: add pc, r1 (448F) -> pc = 0x0E
+  // +0x0C: table[3] = {2, 4, 6}, pad = 0 -> targets 0x12, 0x16, 0x1A
+  // +0x12: case 0: movs r0, #11; bx lr
+  // +0x16: case 1: movs r0, #22; bx lr
+  // +0x1A: case 2: movs r0, #33; bx lr
+  // +0x1E: default: movs r0, #77; bx lr
+  put16(code, 0x00, {0x2802, 0xD80C, 0xA101, 0x5C09, 0x0049, 0x448F});
+  code[0x0C] = 2; code[0x0D] = 4; code[0x0E] = 6; code[0x0F] = 0;
+  put16(code, 0x12, {0x200B, 0x4770});
+  put16(code, 0x16, {0x2016, 0x4770});
+  put16(code, 0x1A, {0x2021, 0x4770});
+  put16(code, 0x1E, {0x204D, 0x4770});
+
+  auto v = make_view(gbaThumb, base, code);
+  v->AddFunctionForAnalysis(gbaThumb, base);
+  v->UpdateAnalysisAndWait();
+  auto fn = v->GetAnalysisFunction(gbaThumb, base);
+  REQUIRE(fn != nullptr);
+  const std::string hlil = dump_hlil(fn);
+  CHECK_MSG(hlil.find("0xb") != std::string::npos && hlil.find("0x16") != std::string::npos &&
+                hlil.find("0x21") != std::string::npos,
+            "expected Thumb-1 inline ldrb+add pc switch targets recovered, got:\n" << hlil);
+
+  // 2. NDS7 BIOS_CustomHalt: 1-arg wrapper (`mov r2, r0; swi #0x1F`) gets 1 param; direct `swi #0x1F` keeps 3 params!
+  auto nds7 = Platform::GetByName("nds-arm7");
+  REQUIRE(nds7 != nullptr);
+  std::vector<uint8_t> ncode(0x40, 0);
+  put32(ncode, 0x00, {0xE1A02000, 0xEF1F0000, 0xE12FFF1E}); // mov r2, r0; swi #0x1F0000; bx lr
+  put32(ncode, 0x20, {0xEF1F0000, 0xE12FFF1E});             // swi #0x1F0000; bx lr
+  auto nv = make_view(nds7, 0x02380000ULL, ncode);
+  nv->AddFunctionForAnalysis(nds7, 0x02380000ULL);
+  nv->AddFunctionForAnalysis(nds7, 0x02380020ULL);
+  nv->UpdateAnalysisAndWait();
+  auto f1 = nv->GetAnalysisFunction(nds7, 0x02380000ULL);
+  auto f3 = nv->GetAnalysisFunction(nds7, 0x02380020ULL);
+  REQUIRE(f1 && f3);
+  CHECK_MSG(f1->GetType()->GetParameters().size() == 1, "mov r2,r0 + swi 0x1F must be 1-arg CustomHalt");
+  CHECK_MSG(f3->GetType()->GetParameters().size() == 3, "direct swi 0x1F must remain 3-arg CustomHalt");
+}
+
 } // namespace

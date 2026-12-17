@@ -9,66 +9,13 @@
 #include "binaryninjaapi.h"
 #include "highlevelilinstruction.h"
 #include "render/ctr_tables.hpp"
+#include "render/hlil_type_match.hpp"
 
 namespace armgame::render {
 
 using namespace BinaryNinja;
 
 namespace {
-
-bool type_has_name(Type* type, const char* expected) {
-  if (!type) return false;
-  if (auto rn = type->GetRegisteredName()) {
-    if (rn->GetName().GetString() == expected) return true;
-  }
-  if (type->GetClass() == NamedTypeReferenceClass) {
-    if (auto ntr = type->GetNamedTypeReference()) {
-      if (ntr->GetName().GetString() == expected) return true;
-    }
-  }
-  return false;
-}
-
-bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected) {
-  auto t = expr.GetType().GetValue();
-  return t && type_has_name(t, expected);
-}
-
-bool parent_context_matches(const HighLevelILInstruction& instr, const char* expected) {
-  if (!instr.function) return false;
-  const auto parent = instr.GetParent();
-  if (parent.exprIndex == instr.exprIndex) return false;
-
-  switch (parent.operation) {
-    case HLIL_CMP_E:
-    case HLIL_CMP_NE: {
-      const auto left = parent.GetLeftExpr();
-      const auto right = parent.GetRightExpr();
-      if (left.exprIndex == instr.exprIndex) return expr_has_type_name(right, expected);
-      if (right.exprIndex == instr.exprIndex) return expr_has_type_name(left, expected);
-      return false;
-    }
-    case HLIL_ASSIGN: {
-      const auto dest = parent.GetDestExpr<HLIL_ASSIGN>();
-      return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
-    }
-    case HLIL_VAR_INIT: {
-      const auto var = parent.GetDestVariable<HLIL_VAR_INIT>();
-      auto fn = instr.function->GetFunction();
-      if (!fn) return false;
-      auto vt = fn->GetVariableType(var).GetValue();
-      return vt && type_has_name(vt, expected);
-    }
-    case HLIL_RET: {
-      auto fn = instr.function->GetFunction();
-      if (!fn) return false;
-      auto rt = fn->GetReturnType().GetValue();
-      return rt && type_has_name(rt, expected);
-    }
-    default:
-      return false;
-  }
-}
 
 bool is_ctr_hlil_func(HighLevelILFunction* func) {
   if (!func) return false;
@@ -83,29 +30,21 @@ class CtrIpcHeaderRenderer : public ConstantRenderer {
   bool IsValidForType(HighLevelILFunction* func, Type* type) override {
     if (!is_ctr_hlil_func(func) || !type) return false;
     if (type_has_name(type, "CtrIpcHeader") || type_has_name(type, "CtrIpcCommandBuf")) return true;
-    return type->GetClass() == IntegerTypeClass && type->GetWidth() == 4;
+    return type->GetClass() == IntegerTypeClass && (type->GetWidth() == 4 || type->GetWidth() == 8);
   }
 
   bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
                       HighLevelILTokenEmitter& tokens, DisassemblySettings*,
                       BNOperatorPrecedence) override {
-    if (!is_ctr_hlil_func(instr.function)) return false;
+    if (!is_ctr_hlil_func(instr.function) || is_bitwise_operand(instr)) return false;
 
-    bool matched = type_has_name(type, "CtrIpcHeader") || type_has_name(type, "CtrIpcCommandBuf") ||
-                   parent_context_matches(instr, "CtrIpcHeader");
-    if (!matched && instr.function) {
-      const auto parent = instr.GetParent();
-      if (parent.operation == HLIL_ASSIGN) {
-        const auto dest = parent.GetDestExpr<HLIL_ASSIGN>();
-        if (dest.operation == HLIL_DEREF_FIELD && dest.GetOffset<HLIL_DEREF_FIELD>() == 0 &&
-            expr_has_type_name(dest, "CtrIpcHeader")) {
-          matched = true;
-        }
-      }
-    }
+    const bool matched = type_has_name(type, "CtrIpcHeader") || type_has_name(type, "CtrIpcCommandBuf") ||
+                         parent_context_matches(instr, "CtrIpcHeader");
     if (!matched) return false;
 
     const uint32_t u = static_cast<uint32_t>(val);
+    // Bits [15:12] are architecturally reserved (0) in 3DS IPC headers.
+    if (((u >> 12) & 0xFU) != 0U) return false;
     const uint32_t cmd_id = u >> 16;
     const uint32_t normal = (u >> 6) & 0x3FU;
     const uint32_t translate = u & 0x3FU;
@@ -132,37 +71,46 @@ class CtrResultRenderer : public ConstantRenderer {
   bool IsValidForType(HighLevelILFunction* func, Type* type) override {
     if (!is_ctr_hlil_func(func) || !type) return false;
     if (type_has_name(type, "CtrResult")) return true;
-    return type->GetClass() == IntegerTypeClass && type->GetWidth() == 4;
+    return type->GetClass() == IntegerTypeClass && (type->GetWidth() == 4 || type->GetWidth() == 8);
   }
 
   bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
                       HighLevelILTokenEmitter& tokens, DisassemblySettings*,
                       BNOperatorPrecedence) override {
-    if (!is_ctr_hlil_func(instr.function)) return false;
-    if (!type_has_name(type, "CtrResult") && !parent_context_matches(instr, "CtrResult")) {
+    if (!is_ctr_hlil_func(instr.function) || is_bitwise_operand(instr)) return false;
+    const bool direct = type_has_name(type, "CtrResult");
+    if (!direct && !parent_context_matches(instr, "CtrResult", /*allow_ordered_cmp=*/true)) {
       return false;
     }
 
     const uint32_t u = static_cast<uint32_t>(val);
     if (u == 0) {
+      // Preserve clean `(int32_t)res < 0` / `res >= 0` R_FAILED/R_SUCCEEDED checks as numeric 0 or OK.
       tokens.Append(CodeSymbolToken, "CTR_RESULT_OK");
       return true;
     }
 
+    // Guard against reserved bits [20:18] being non-zero or plain boolean/small integer `1`
+    // (common in `if (res < 0) flag = 1;` where BN unifies local types).
+    if (((u >> 18) & 0x7U) != 0U) return false;
     const uint32_t level = (u >> 27) & 0x1FU;
     const uint32_t summary = (u >> 21) & 0x3FU;
     const uint32_t mod = (u >> 10) & 0xFFU;
     const uint32_t desc = u & 0x3FFU;
 
     const char* lvl_s = ctr_level_name(level);
+    if (!lvl_s) return false;
+    // Plain non-error `level=0, summary=0, mod=0, desc<16` is almost never a real CTR_RESULT code
+    // unless explicitly typed as CtrResult and not a bare boolean `1`.
+    if (level == 0U && summary == 0U && mod == 0U && desc < 16U) return false;
+
     const char* sum_s = ctr_summary_name(summary);
     const char* mod_s = ctr_module_name(mod);
     const char* desc_s = ctr_common_desc_name(desc);
 
     tokens.Append(CodeSymbolToken, "CTR_RESULT");
     tokens.AppendOpenParen();
-    if (lvl_s) tokens.Append(TypeNameToken, lvl_s);
-    else tokens.Append(IntegerToken, std::to_string(level), level);
+    tokens.Append(TypeNameToken, lvl_s);
     tokens.Append(TextToken, ", ");
     if (sum_s) tokens.Append(TypeNameToken, sum_s);
     else tokens.Append(IntegerToken, std::to_string(summary), summary);

@@ -7,6 +7,14 @@
 
 namespace armgame::vfpv2 {
 
+// Separate FPSCR condition flags for Armv6KVfpv2 so integer flag-setters scheduled between
+// vcmp/vcmpe and vmrs apsr_nzcv, fpscr do not clobber the floating-point comparison result.
+constexpr uint32_t IL_FLAG_FN = 16;
+constexpr uint32_t IL_FLAG_FZ = 18;
+constexpr uint32_t IL_FLAG_FC = 20;
+constexpr uint32_t IL_FLAG_FV = 22;
+constexpr uint32_t IL_FLAGWRITE_FPSCR_COMPARE = 16;
+
 enum class RegModel : uint8_t {
   SplitSingle,  // ARM11 VFPv2: s0..s31 full-width; d0..d15 lifted via s(2k), s(2k+1)
   NativeDouble, // Stock armv7/NEON hook: d0..d31 native 8-byte sub-registers

@@ -1,9 +1,11 @@
 #include "abi/aapcs_eabi.hpp"
 #include "abi/aapcs_vfp.hpp"
 #include "abi/syscall_cc.hpp"
+#include "analysis/arm_switch_workflow.hpp"
 #include "analysis/gba_discover.hpp"
 #include "analysis/ipc_annotate.hpp"
 #include "analysis/lifted_rewrites.hpp"
+#include "analysis/nds_discover.hpp"
 #include "analysis/svc_wrappers.hpp"
 #include "analysis/switch_helpers.hpp"
 #include "arch/aarch64_hook.hpp"
@@ -12,12 +14,14 @@
 #include "arch/isa_profile.hpp"
 #include "arch/thumb1_arch.hpp"
 #include "binaryninjaapi.h"
+#include "loader/common.hpp"
 #include "platform/ctr.hpp"
 #include "platform/gba.hpp"
 #include "platform/nds.hpp"
 #include "platform/nx.hpp"
 #include "platform/types.hpp"
 #include "render/ctr_renderers.hpp"
+#include "render/gba_nds_renderers.hpp"
 #include "render/nx_renderers.hpp"
 
 using namespace BinaryNinja;
@@ -109,19 +113,24 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
 
   armgame::render::register_ctr_renderers();
   armgame::render::register_nx_renderers();
+  armgame::render::register_gba_nds_renderers();
+  armgame::loader::register_armgame_loaders();
 
   auto modWf = Workflow::Get("core.module.metaAnalysis")->Clone("core.module.metaAnalysis");
   if (!armgame::platform::register_platform_type_activity(modWf) ||
       !armgame::analysis::register_switch_helpers_activity(modWf) ||
       !armgame::analysis::register_gba_discover_activity(modWf) ||
+      !armgame::analysis::register_nds_discover_activity(modWf) ||
       !armgame::analysis::register_svc_wrappers_activity(modWf) ||
+      !armgame::analysis::register_gba_tag_copies_activity(modWf) ||
       !armgame::analysis::register_ipc_annotate_activity(modWf) || !Workflow::RegisterWorkflow(modWf)) {
     LogError("ARM Game Platform failed to register module workflow.");
     return false;
   }
 
   auto fnWf = Workflow::Get("core.function.metaAnalysis")->Clone("core.function.metaAnalysis");
-  if (!armgame::analysis::register_lifted_rewrites_activity(fnWf) || !Workflow::RegisterWorkflow(fnWf)) {
+  if (!armgame::analysis::register_lifted_rewrites_activity(fnWf) ||
+      !armgame::analysis::register_arm_switch_workflow(fnWf) || !Workflow::RegisterWorkflow(fnWf)) {
     LogError("ARM Game Platform failed to register function workflow.");
     return false;
   }

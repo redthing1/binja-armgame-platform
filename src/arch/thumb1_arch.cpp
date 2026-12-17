@@ -10,12 +10,14 @@
 
 #include "analysis/metadata.hpp"
 #include "analysis/switch_helpers.hpp"
+#include "analysis/veneers.hpp"
 #include "arch/isa_filter.hpp"
 #include "armv7.h"
 #include "il.h"
 #include "lowlevelilinstruction.h"
 #include "spec.h"
 #include "disassembler.h"
+#include "util.hpp"
 
 namespace armgame {
 
@@ -131,6 +133,16 @@ bool Thumb1Architecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, 
   decomp_result res;
   size_t instrLen = 0;
   if (!decode_thumb1(m_profile, data, addr, maxLen, res, instrLen)) return false;
+
+  const uint16_t hw0 = read_u16le(data);
+  // Thumb `bx pc` (0x4778) jumps to ARM mode at Align(PC, 4) = (addr + 4) & ~3.
+  // Stock thumb2 leaves it unresolved / off by +2 when addr % 4 == 2.
+  if (hw0 == 0x4778U) {
+    result.length = 2;
+    result.AddBranch(UnconditionalBranch, (addr + 4ULL) & ~3ULL, m_arm);
+    return true;
+  }
+
   if (!m_stockThumb->GetInstructionInfo(data, addr, instrLen, result)) return false;
 
   for (size_t i = 0; i < result.branchCount; ++i) {
@@ -144,7 +156,6 @@ bool Thumb1Architecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, 
   }
 
   // ARMv4T: only BX switches mode; POP {..., pc} stays in Thumb mode.
-  const uint16_t hw0 = read_u16le(data);
   if (!has_v5_interworking_loads(m_profile) && (hw0 & 0xFF87U) != 0x4700U) {
     result.archTransitionByTargetAddr = false;
   }
@@ -169,6 +180,28 @@ bool Thumb1Architecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t 
   size_t instrLen = 0;
   if (!decode_thumb1(m_profile, data, addr, len, res, instrLen)) return false;
   len = instrLen;
+
+  const uint16_t hw0 = read_u16le(data);
+  if (hw0 == 0x4778U) {
+    il.AddInstruction(il.Jump(il.ConstPointer(4, (addr + 4ULL) & ~3ULL)));
+    return true;
+  }
+  // Thumb-1 `mov pc, rM` (0x4687 | (rm<<3)) and `add pc, rM` (0x4487 | (rm<<3)) stay in Thumb mode
+  // and architecturally clear bit 0 (`& ~1`).
+  if ((hw0 & 0xFF87U) == 0x4687U) {
+    const uint32_t rm = (hw0 >> 3) & 0xFU;
+    ExprId dst = (rm == 15U) ? il.ConstPointer(4, (addr + 4ULL) & ~1ULL)
+                             : il.And(4, il.Register(4, REG_R0 + rm), il.Const(4, ~1U));
+    il.AddInstruction(il.Jump(dst));
+    return true;
+  }
+  if ((hw0 & 0xFF87U) == 0x4487U) {
+    const uint32_t rm = (hw0 >> 3) & 0xFU;
+    ExprId rhs = (rm == 15U) ? il.Const(4, addr + 4ULL) : il.Register(4, REG_R0 + rm);
+    il.AddInstruction(il.Jump(il.And(4, il.Add(4, il.Const(4, addr + 4ULL), rhs), il.Const(4, ~1U))));
+    return true;
+  }
+
   GetLowLevelILForThumbInstruction(this, il, &res, false);
   return true;
 }
@@ -200,6 +233,12 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
   const bool translate_tail_calls = context.GetTranslateTailCalls();
   const uint64_t max_size = context.GetMaxFunctionSize();
   uint64_t total_size = 0;
+
+  const bool has_segments = !view->GetSegments().empty();
+  auto is_valid_exec = [&](uint64_t target) {
+    if (!view->IsValidOffset(target)) return false;
+    return !has_segments || view->IsOffsetExecutable(target);
+  };
 
   std::queue<ArchAndAddr> work;
   std::set<ArchAndAddr> seen;
@@ -253,7 +292,8 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
           target_block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch, true);
           seen.insert(loc);
           context.AddFunctionBasicBlock(split);
-          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch);
+          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch,
+                                        block->GetStart() != loc.address);
         }
         break;
       }
@@ -278,8 +318,18 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
       for (size_t i = 0; i < info.branchCount; ++i) {
         const auto bt = info.branchType[i];
         if (bt == CallDestination) {
-          const uint64_t call_target = info.branchTarget[i] & ~1ULL;
-          if (auto hit = helper_map.find(call_target); hit != helper_map.end()) {
+          uint64_t call_target = info.branchTarget[i] & ~1ULL;
+          auto hit = helper_map.find(call_target);
+          if (hit == helper_map.end()) {
+            const bool target_is_thumb =
+                info.branchArch[i] ? (info.branchArch[i] == GetObject()) : (loc.arch->GetObject() == GetObject());
+            if (auto resolved = analysis::resolve_veneer(view, info.branchTarget[i] & ~1ULL, target_is_thumb,
+                                                         m_profile == IsaProfile::Armv4T)) {
+              hit = helper_map.find(resolved->target & ~1ULL);
+              if (hit != helper_map.end()) call_target = hit->first;
+            }
+          }
+          if (hit != helper_map.end()) {
             if (auto tbl = analysis::parse_switch_table(view, this, hit->second, func_start, loc.address)) {
               analysis::define_switch_table_datavar(view, *tbl);
               direct_refs[call_target].emplace(loc);
@@ -296,11 +346,11 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
             }
           }
 
-          if (view->IsValidOffset(info.branchTarget[i]) && view->IsOffsetExecutable(info.branchTarget[i])) {
+          if (is_valid_exec(info.branchTarget[i])) {
             Ref<Architecture> dst_arch =
                 info.branchArch[i] ? Ref<Architecture>(new CoreArchitecture(info.branchArch[i])) : loc.arch;
             Ref<Platform> dst_plat = func_platform;
-            if (dst_arch != func_platform->GetArchitecture()) {
+            if (dst_arch->GetObject() != func_platform->GetArchitecture()->GetObject()) {
               if (auto rel = func_platform->GetRelatedPlatform(dst_arch)) dst_plat = rel;
             }
             if (auto callee = view->AddFunctionForAnalysis(dst_plat, info.branchTarget[i], true)) {
@@ -315,16 +365,17 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
           }
         } else if (bt == UnconditionalBranch || bt == TrueBranch || bt == FalseBranch) {
           ends_block = true;
-          if (view->IsValidOffset(info.branchTarget[i]) && view->IsOffsetExecutable(info.branchTarget[i])) {
+          if (is_valid_exec(info.branchTarget[i])) {
             Ref<Architecture> dst_arch =
                 info.branchArch[i] ? Ref<Architecture>(new CoreArchitecture(info.branchArch[i])) : loc.arch;
             Ref<Platform> dst_plat = func_platform;
-            if (dst_arch != func_platform->GetArchitecture()) {
+            if (dst_arch->GetObject() != func_platform->GetArchitecture()->GetObject()) {
               if (auto rel = func_platform->GetRelatedPlatform(dst_arch)) dst_plat = rel;
             }
             direct_refs[info.branchTarget[i]].emplace(loc);
             auto other = function->GetCalleeForAnalysis(dst_plat, info.branchTarget[i], true);
             if (translate_tail_calls && other && other->GetStart() != func_start && bt == UnconditionalBranch) {
+              context.AddTempOutgoingReference(other);
               if (!other->CanReturn()) {
                 direct_no_ret.insert(loc);
                 block->SetCanExit(false);
@@ -333,6 +384,32 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
               ArchAndAddr dst(dst_arch, info.branchTarget[i]);
               block->AddPendingOutgoingEdge(bt, dst.address, dst.arch);
               if (seen.insert(dst).second) work.push(dst);
+            }
+          }
+        } else if (bt == SystemCall) {
+          uint32_t sc_id = 0xFFFFFFFFU;
+          if (info.length == 2 && opcode[1] == 0xDFU) {
+            sc_id = opcode[0];
+          } else if (info.length == 4) {
+            const uint32_t w = rd_u32_le(opcode);
+            if ((w >> 28) != 0xFU && (w & 0x0F000000U) == 0x0F000000U) {
+              sc_id = w & 0x00FFFFFFU;
+              if ((sc_id & 0xFFFFU) == 0U && sc_id != 0U) sc_id >>= 16;
+            }
+          }
+          if (sc_id != 0xFFFFFFFFU) {
+            Ref<Platform> sc_plat = func_platform;
+            if (loc.arch->GetObject() != func_platform->GetArchitecture()->GetObject()) {
+              if (auto rel = func_platform->GetRelatedPlatform(loc.arch)) sc_plat = rel;
+            }
+            if (auto sc_type = sc_plat ? sc_plat->GetSystemCallType(sc_id) : nullptr) {
+              if (!sc_type->CanReturn()) {
+                ends_block = true;
+                if (info.branchCount == 1) {
+                  direct_no_ret.insert(loc);
+                  block->SetCanExit(false);
+                }
+              }
             }
           }
         } else if (bt == FunctionReturn) {
@@ -387,6 +464,38 @@ void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalys
   }
 
   context.Finalize();
+}
+
+bool Thumb1Architecture::CanAssemble() { return m_stockThumb->CanAssemble(); }
+bool Thumb1Architecture::Assemble(const std::string& code, uint64_t addr, DataBuffer& result, std::string& errors) {
+  return m_stockThumb->Assemble(code, addr, result, errors);
+}
+bool Thumb1Architecture::IsNeverBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->IsNeverBranchPatchAvailable(data, addr, len);
+}
+bool Thumb1Architecture::IsAlwaysBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->IsAlwaysBranchPatchAvailable(data, addr, len);
+}
+bool Thumb1Architecture::IsInvertBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->IsInvertBranchPatchAvailable(data, addr, len);
+}
+bool Thumb1Architecture::IsSkipAndReturnZeroPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->IsSkipAndReturnZeroPatchAvailable(data, addr, len);
+}
+bool Thumb1Architecture::IsSkipAndReturnValuePatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->IsSkipAndReturnValuePatchAvailable(data, addr, len);
+}
+bool Thumb1Architecture::ConvertToNop(uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->ConvertToNop(data, addr, len);
+}
+bool Thumb1Architecture::AlwaysBranch(uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->AlwaysBranch(data, addr, len);
+}
+bool Thumb1Architecture::InvertBranch(uint8_t* data, uint64_t addr, size_t len) {
+  return m_stockThumb->InvertBranch(data, addr, len);
+}
+bool Thumb1Architecture::SkipAndReturnValue(uint8_t* data, uint64_t addr, size_t len, uint64_t value) {
+  return m_stockThumb->SkipAndReturnValue(data, addr, len, value);
 }
 
 } // namespace armgame

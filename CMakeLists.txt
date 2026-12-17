@@ -70,8 +70,24 @@ add_library(armgame_backend STATIC
   src/analysis/svc_wrappers.cpp
   src/analysis/ipc_annotate.cpp
   src/analysis/gba_discover.cpp
+  src/analysis/nds_discover.cpp
+  src/analysis/arm_switch_workflow.cpp
+  src/data/ctr_services.cpp
+  src/data/mmio_db.cpp
+  src/loader/common.cpp
+  src/loader/decompress.cpp
+  src/loader/gba_format.cpp
+  src/loader/gba_view.cpp
+  src/loader/nds_format.cpp
+  src/loader/nds_view.cpp
+  src/loader/ctr_format.cpp
+  src/loader/ctr_view.cpp
+  src/loader/nx_format.cpp
+  src/loader/nx_view.cpp
+  src/render/hlil_type_match.cpp
   src/render/ctr_renderers.cpp
   src/render/nx_renderers.cpp
+  src/render/gba_nds_renderers.cpp
 )
 target_include_directories(armgame_backend PUBLIC src)
 target_link_libraries(armgame_backend PUBLIC armv7_upstream binaryninjaapi)
@@ -123,6 +139,10 @@ if(BUILD_TESTING)
     test/test_gba_discover.cpp
     test/test_renderers.cpp
     test/test_persistence.cpp
+    test/test_gba_loader.cpp
+    test/test_nds_loader.cpp
+    test/test_ctr_loader.cpp
+    test/test_nx_loader.cpp
     src/plugin.cpp
   )
   target_include_directories(armgame_platform_test PRIVATE test)

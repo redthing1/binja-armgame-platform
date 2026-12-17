@@ -1,15 +1,15 @@
 # ARM Game Platform for Binary Ninja
 
-Native ARM architectures, ABIs, OS platforms, and analysis workflows for GBA, Nintendo DS, Nintendo 3DS, and Nintendo Switch. Container loading and annotations live in [binja_gameroms_plugin](https://github.com/redthing1/binja_gameroms_plugin).
+Native loaders, ARM architectures, ABIs, OS platforms, analysis workflows, and constant renderers for GBA, Nintendo DS/DSi, Nintendo 3DS, and Nintendo Switch. Container prep scripts live in [binja_gameroms_plugin](https://github.com/redthing1/binja_gameroms_plugin).
 
-| Console | Platforms | Support |
-| --- | --- | --- |
-| GBA | `gba-arm`, `gba-thumb` | ARMv4T/Thumb-1, base AAPCS, BIOS SWIs, veneers, Thumb-1 switch recovery, IRQ and pointer-table discovery. |
-| NDS | `nds-arm9`, `nds-arm7` (`-thumb`) | ARMv5TE/ARMv4T, ARM946E-S CP15 intrinsics, base AAPCS, separate ARM9/ARM7 BIOS SWIs, veneers and switches. |
-| 3DS | `ctr-arm11` (`-thumb`) | ARMv6K + VFPv2, hard-float AAPCS-VFP, Horizon CTR SVCs, TLS/IPC analysis, `CTR_IPC_CMD` and `CTR_RESULT` rendering. |
-| Switch | `nx-aarch64`, `nx-aarch32` (`-thumb`) | Stock AArch64/ARMv7 hooks, Horizon NX SVCs, local PLT veneers, TLS/CMIF IPC analysis, `NX_RESULT` and `NX_HIPC_HDR` rendering. |
+| Console | Platforms | Loaders | Highlights |
+| --- | --- | --- | --- |
+| GBA | `gba-arm`, `gba-thumb` | `GBA` (`.gba`, `.mb`) | ARMv4T/Thumb-1, base AAPCS, BIOS SWIs, veneers, switches, IRQ/DMA/pointer-table discovery, MMIO & VRAM/IWRAM/EWRAM mapping. |
+| NDS / DSi | `nds-arm9`, `nds-arm7` (`-thumb`) | `NDS ARM9`, `NDS ARM7` (`.nds`) | ARMv5TE/ARMv4T, ARM946E-S CP15 intrinsics, separate ARM9/ARM7 BIOS SWIs, BLZ-8, autoloads, DSi `arm9i`/`arm7i` + `MBK` NWRAM, overlays, IRQ/ctor discovery. |
+| 3DS | `ctr-arm11` (`-thumb`) | `3DS CXIEXE`, `3DS CRO0`, `3DSX` | ARMv6K + VFPv2, hard-float AAPCS-VFP, Horizon CTR SVCs, ARMCC PIC veneers, TLS/IPC service decode, `CTR_IPC_CMD` & `CTR_RESULT` rendering, multi-module CXI+CRS+CRO bundles. |
+| Switch | `nx-aarch64`, `nx-aarch32` (`-thumb`) | `Switch NSO0`, `Switch NRO0`, `Switch KIP1`, `Switch NXEXE` | Stock AArch64/ARMv7 hooks, Horizon NX SVCs, multi-NSO `rtld` cross-module linking, DWARF `.eh_frame`/`.ARM.exidx` discovery, CMIF/Domain/TIPC IPC tagging, `NX_RESULT` & `NX_HIPC_HDR` rendering. |
 
-Architectures live in [src/arch](src/arch), calling conventions in [src/abi](src/abi), platforms in [src/platform](src/platform), workflows in [src/analysis](src/analysis), and HLIL constant renderers in [src/render](src/render), with headless tests in [test](test).
+Architectures live in [src/arch](src/arch), calling conventions in [src/abi](src/abi), platforms in [src/platform](src/platform), native loaders in [src/loader](src/loader), hardware/service tables in [src/data](src/data), workflows in [src/analysis](src/analysis), and HLIL constant renderers in [src/render](src/render), with headless tests in [test](test).
 
 ## Build and install
 
@@ -29,9 +29,11 @@ cmake --install build-release
 
 Set `BN_USER_PLUGINS_DIR` at configure time to choose an install directory, or `-DARMGAME_SANITIZE=ON` for ASan/UBSan test builds. The stock `arch_armv7` and `arch_arm64` plugins are required.
 
-## Loader integration
+## Container prep and loader metadata
 
-Loaders only need to select one of the registered platforms. Optional loader metadata (`armgame.context`) is documented in [doc/loader-api.md](doc/loader-api.md).
+Direct binaries (`.gba`, `.mb`, `.nds`, `.cro`/`.crs`, `.3dsx`, `NSO0`, `NRO0`, `KIP1`) open directly. For encrypted 3DS containers (`.cia`/`.3ds`/`.cxi`) or multi-NSO Switch ExeFS bundles, use `tools/ctr_prep.py` or `tools/nx_prep.py` from [binja_gameroms_plugin](https://github.com/redthing1/binja_gameroms_plugin).
+
+External loaders targeting the registered platforms can supply optional `armgame.context` metadata; see [doc/loader-api.md](doc/loader-api.md).
 
 ## References
 

@@ -35,6 +35,8 @@ const char* vfp_sysreg_name(uint32_t reg) {
     case 6: return "mvfr1";
     case 7: return "mvfr0";
     case 8: return "fpexc";
+    case 9: return "fpinst";
+    case 10: return "fpinst2";
     default: return nullptr;
   }
 }
@@ -46,6 +48,8 @@ uint32_t vfp_sysreg_id(uint32_t reg) {
     case 6: return REGS_MVFR1;
     case 7: return REGS_MVFR0;
     case 8: return REGS_FPEXC;
+    case 9: return REGS_FPINST;
+    case 10: return REGS_FPINST2;
     default: return REGS_FPSCR;
   }
 }
@@ -140,9 +144,16 @@ bool is_stock_armv7_broken_vfp(uint32_t w) {
     const uint32_t P = (w >> 24) & 1U, U = (w >> 23) & 1U, D = (w >> 22) & 1U, W = (w >> 21) & 1U;
     const uint32_t imm8 = w & 0xFFU;
     // Dual-single VMOV (sM, sM+1 <-> rT, rT2)
-    if (!is_double && P == 0U && U == 0U && D == 1U && W == 0U && ((w >> 6) & 3U) == 0U) return true;
-    // FLDMX / FSTMX (double multi load/store with odd imm8)
-    if (is_double && ((P == 0U && U == 1U) || (P == 1U && U == 0U && W == 1U)) && (imm8 & 1U) != 0U) return true;
+    if (!is_double && P == 0U && U == 0U && D == 1U && W == 0U && ((w >> 6) & 3U) == 0U && ((w >> 4) & 1U) == 1U) {
+      const uint32_t sm = ((w & 0xFU) << 1) | ((w >> 5) & 1U);
+      if (sm + 1U < 32U) return true;
+    }
+    // FLDMX / FSTMX (double multi load/store with odd imm8 >= 3, d0..d31 bounds)
+    if (is_double && ((P == 0U && U == 1U) || (P == 1U && U == 0U && W == 1U)) && (imm8 & 1U) != 0U &&
+        imm8 >= 3U) {
+      const uint32_t start = (((w >> 12) & 0xFU) | (D << 4));
+      if (start + (imm8 / 2U) <= 32U) return true;
+    }
   }
   return false;
 }
@@ -269,7 +280,7 @@ bool format_text(uint32_t w, uint64_t addr, std::vector<InstructionTextToken>& o
       }
       return true;
     }
-    if (is_double && (opc1 == 0U || opc1 == 2U)) {
+    if (is_double && (opc1 == 0U || opc1 == 2U) && ((w >> 5) & 3U) == 0U && (w & 0xFU) == 0U) {
       const uint32_t dn = (((w >> 7) & 1U) << 4) | ((w >> 16) & 0xFU);
       if (dn >= max_d) return false;
       const uint32_t lane = opc1 >> 1;
@@ -316,7 +327,7 @@ bool format_text(uint32_t w, uint64_t addr, std::vector<InstructionTextToken>& o
     const uint32_t rn = (w >> 16) & 0xFU, vd_f = (w >> 12) & 0xFU, imm8 = w & 0xFFU;
 
     // 64-bit dual-ARM VMOV
-    if (P == 0U && U == 0U && D == 1U && W == 0U && ((w >> 6) & 3U) == 0U) {
+    if (P == 0U && U == 0U && D == 1U && W == 0U && ((w >> 6) & 3U) == 0U && ((w >> 4) & 1U) == 1U) {
       const uint32_t rt2 = rn, rt = vd_f;
       emit_mnem(out, "vmov" + cs);
       if (!is_double) {
@@ -520,7 +531,9 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
         cond_wrap(il, cond, [&]() {
           ExprId lhs = read_v(vd, 0);
           ExprId rhs = (opc2 == 5U) ? il.FloatConstRaw(sz, 0) : read_v(vm, 2);
-          il.AddInstruction(il.FloatSub(sz, lhs, rhs, IL_FLAGWRITE_FLOAT_COMPARE));
+          const uint32_t fwt =
+              (model == RegModel::SplitSingle) ? IL_FLAGWRITE_FPSCR_COMPARE : IL_FLAGWRITE_FLOAT_COMPARE;
+          il.AddInstruction(il.FloatSub(sz, lhs, rhs, fwt));
         });
         return true;
       }
@@ -557,7 +570,8 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
         cond_wrap(il, cond, [&]() {
           ExprId src = read_v(vm, 0);
           ExprId rounded = op7 ? src : il.RoundToInt(sz, src);
-          il.AddInstruction(il.SetRegister(4, REG_S0 + sd, il.FloatToInt(4, rounded)));
+          ExprId conv = (opc2 == 12U) ? il.LowPart(4, il.FloatToInt(8, rounded)) : il.FloatToInt(4, rounded);
+          il.AddInstruction(il.SetRegister(4, REG_S0 + sd, conv));
         });
         return true;
       }
@@ -578,7 +592,7 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
       });
       return true;
     }
-    if (is_double && (opc1 == 0U || opc1 == 2U)) {
+    if (is_double && (opc1 == 0U || opc1 == 2U) && ((w >> 5) & 3U) == 0U && (w & 0xFU) == 0U) {
       const uint32_t dn = (((w >> 7) & 1U) << 4) | ((w >> 16) & 0xFU);
       if (dn >= max_d) return false;
       const uint32_t lane = opc1 >> 1;
@@ -610,8 +624,15 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
       if (!vfp_sysreg_name(sreg)) return false;
       cond_wrap(il, cond, [&]() {
         if (L && rt == 15U && sreg == 1U) {
-          // vmrs apsr_nzcv, fpscr: flags were already written by vcmp/vcmpe.
-          il.AddInstruction(il.Nop());
+          if (model == RegModel::SplitSingle) {
+            // Transfer FPSCR NZCV flags into APSR NZCV.
+            il.AddInstruction(il.SetFlag(IL_FLAG_N, il.Flag(IL_FLAG_FN)));
+            il.AddInstruction(il.SetFlag(IL_FLAG_Z, il.Flag(IL_FLAG_FZ)));
+            il.AddInstruction(il.SetFlag(IL_FLAG_C, il.Flag(IL_FLAG_FC)));
+            il.AddInstruction(il.SetFlag(IL_FLAG_V, il.Flag(IL_FLAG_FV)));
+          } else {
+            il.AddInstruction(il.Nop());
+          }
         } else if (L) {
           il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(REG_R0 + rt)}, ARMV7_INTRIN_VMRS,
                                          {il.Const(4, vfp_sysreg_id(sreg))}));
@@ -632,7 +653,7 @@ bool lift(LowLevelILFunction& il, uint32_t w, uint64_t addr, RegModel model) {
     const uint32_t rn = (w >> 16) & 0xFU, vd_f = (w >> 12) & 0xFU, imm8 = w & 0xFFU;
 
     // 64-bit dual-ARM VMOV
-    if (P == 0U && U == 0U && D == 1U && W == 0U && ((w >> 6) & 3U) == 0U) {
+    if (P == 0U && U == 0U && D == 1U && W == 0U && ((w >> 6) & 3U) == 0U && ((w >> 4) & 1U) == 1U) {
       const uint32_t rt2 = rn, rt = vd_f;
       if (!is_double) {
         const uint32_t sm = ((w & 0xFU) << 1) | ((w >> 5) & 1U);

@@ -15,6 +15,9 @@ inline constexpr const char* kGenerationKey = "armgame.context_generation";
 inline constexpr const char* kSwitchHelpersKey = "armgame.switch_helpers";
 inline constexpr const char* kSvcWrappersKey = "armgame.svc_wrappers";
 inline constexpr const char* kGbaDiscoveredKey = "armgame.gba_discovered";
+inline constexpr const char* kGbaCopiesTaggedKey = "armgame.gba_copies_tagged";
+inline constexpr const char* kNdsDiscoveredKey = "armgame.nds_discovered";
+inline constexpr const char* kIpcAnnotatedKey = "armgame.ipc_annotated";
 
 enum class SwitchHelperKind : uint8_t {
   ArmccSwitch8,

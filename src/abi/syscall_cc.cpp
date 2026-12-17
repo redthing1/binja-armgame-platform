@@ -19,11 +19,11 @@ std::vector<uint32_t> SwiCallingConvention::GetIntegerArgumentRegisters() {
 }
 
 std::vector<uint32_t> SwiCallingConvention::GetCallerSavedRegisters() {
-  return {REG_R0, REG_R1, REG_R2, REG_R3};
+  return {REG_R0, REG_R1, REG_R2, REG_R3, REG_R12, FAKEREG_SYSCALL_INFO};
 }
 
 std::vector<uint32_t> SwiCallingConvention::GetCalleeSavedRegisters() {
-  return {REG_R4, REG_R5, REG_R6, REG_R7, REG_R8, REG_R9, REG_R10, REG_R11};
+  return {REG_R4, REG_R5, REG_R6, REG_R7, REG_R8, REG_R9, REG_R10, REG_R11, REG_LR};
 }
 
 uint32_t SwiCallingConvention::GetIntegerReturnValueRegister() { return REG_R0; }
@@ -76,11 +76,12 @@ std::vector<uint32_t> CtrSvcCallingConvention::GetIntegerArgumentRegisters() {
 }
 
 std::vector<uint32_t> CtrSvcCallingConvention::GetCallerSavedRegisters() {
-  return {REG_R0, REG_R1, REG_R2, REG_R3};
+  // r4 & r5 are return registers for 6-register SVCs (svcQueryMemory / svcQueryProcessMemory / svcQueryDebugProcessMemory).
+  return {REG_R0, REG_R1, REG_R2, REG_R3, REG_R4, REG_R5, REG_R12, FAKEREG_SYSCALL_INFO};
 }
 
 std::vector<uint32_t> CtrSvcCallingConvention::GetCalleeSavedRegisters() {
-  std::vector<uint32_t> regs{REG_R4, REG_R5, REG_R6, REG_R7, REG_R8, REG_R9, REG_R10, REG_R11};
+  std::vector<uint32_t> regs{REG_R6, REG_R7, REG_R8, REG_R9, REG_R10, REG_R11, REG_LR};
   regs.reserve(regs.size() + 32);
   for (uint32_t i = 0; i < 32U; ++i) regs.push_back(REG_S0 + i);
   return regs;
@@ -139,8 +140,10 @@ std::vector<uint32_t> Nx64SvcCallingConvention::GetIntegerArgumentRegisters() {
 std::vector<uint32_t> Nx64SvcCallingConvention::GetCallerSavedRegisters() {
   auto arch = GetArchitecture();
   std::vector<uint32_t> regs;
-  regs.reserve(8);
-  for (int i = 0; i <= 7; ++i) regs.push_back(arch->GetRegisterByName("x" + std::to_string(i)));
+  regs.reserve(20);
+  // Horizon/Mesosphere SvcEntry zeroes/clobbers x0..x18 across SVC transitions.
+  for (int i = 0; i <= 18; ++i) regs.push_back(arch->GetRegisterByName("x" + std::to_string(i)));
+  regs.push_back(arch->GetRegisterByName("syscall_info"));
   return regs;
 }
 
@@ -198,11 +201,11 @@ std::vector<uint32_t> Nx32SvcCallingConvention::GetIntegerArgumentRegisters() {
 }
 
 std::vector<uint32_t> Nx32SvcCallingConvention::GetCallerSavedRegisters() {
-  return {REG_R0, REG_R1, REG_R2, REG_R3, REG_R4, REG_R5, REG_R6, REG_R7};
+  return {REG_R0, REG_R1, REG_R2, REG_R3, REG_R4, REG_R5, REG_R6, REG_R7, REG_R12, FAKEREG_SYSCALL_INFO};
 }
 
 std::vector<uint32_t> Nx32SvcCallingConvention::GetCalleeSavedRegisters() {
-  std::vector<uint32_t> regs{REG_R8, REG_R9, REG_R10, REG_R11};
+  std::vector<uint32_t> regs{REG_R8, REG_R9, REG_R10, REG_R11, REG_LR};
   regs.reserve(regs.size() + 16);
   for (uint32_t i = 0; i < 16U; ++i) regs.push_back(REG_Q0 + i);
   return regs;

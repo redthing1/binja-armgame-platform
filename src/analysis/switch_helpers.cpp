@@ -74,7 +74,7 @@ std::optional<SwitchHelperInfo> match_gcc_thumb1_helper(const uint8_t* buf, size
     else if (hw == 0x5808U || hw == 0x5809U) kind = SwitchHelperKind::GccThumb1Si; // ldr r0/r1, [r1, r0]
     else if (hw == 0x448EU || hw == 0x4486U || hw == 0x4686U || hw == 0x468EU) saw_lr_update = true;
     else if (hw == expected_pop) saw_pop = true;
-    else if (hw == 0x4770U) { // bx lr
+    else if (hw == 0x4770U || hw == 0x46F7U) { // bx lr OR mov pc, lr (GCC __gnu_thumb1_case_si / non-interwork)
       if (kind && saw_lr_update && saw_pop) {
         return SwitchHelperInfo{addr, *kind, 0};
       }
@@ -144,7 +144,7 @@ std::optional<SwitchHelperInfo> match_armcc_thumb_helper(const uint8_t* buf, siz
     if ((hw & 0xFF87U) == 0x4486U || (hw & 0xFF87U) == 0x4686U) {
       saw_lr_add = true;
     }
-    if (hw == 0x4770U) { // bx lr
+    if (hw == 0x4770U || hw == 0x46F7U) { // bx lr / mov pc, lr
       if (saw_clear_t && saw_count_load && saw_cmp && saw_idx_load && saw_lr_add) {
         return SwitchHelperInfo{addr, kind, idx_reg};
       }
@@ -154,42 +154,53 @@ std::optional<SwitchHelperInfo> match_armcc_thumb_helper(const uint8_t* buf, siz
   return std::nullopt;
 }
 
-// Structural matcher for ARM-mode RVCT `__ARM_common_switch8` (`ldrb ip, [lr, #-1]` / `sub ip, lr, #1`).
+// Structural matcher for ARM-mode RVCT `__ARM_common_switch8/16/32`.
 std::optional<SwitchHelperInfo> match_armcc_arm_helper(const uint8_t* buf, size_t avail, uint64_t addr) {
   if ((addr & 3ULL) != 0ULL || avail < 24) return std::nullopt;
   const uint32_t w0 = rd32(buf);
-  // Look for `ldrb r12, [lr, #-1]` (0xE55EC001) or `sub r12, lr, #1` (0xE24EC001) or `bic r12, lr, #1` (0xE3CEC001)
-  if (w0 != 0xE55EC001U && w0 != 0xE24EC001U && w0 != 0xE3CEC001U) return std::nullopt;
+  // Look for `ldrb r12, [lr, #-1]` (0xE55EC001), `sub r12, lr, #1` (0xE24EC001),
+  // `bic r12, lr, #1` (0xE3CEC001), or `bic r12, lr, #3` (0xE3CEC003)
+  if (w0 != 0xE55EC001U && w0 != 0xE24EC001U && w0 != 0xE3CEC001U && w0 != 0xE3CEC003U) return std::nullopt;
 
   bool saw_cmp = false;
   bool saw_clamp = false;
-  bool saw_idx_ldrb = false;
+  bool saw_idx_load = false;
   bool saw_add_lr = false;
   uint8_t idx_reg = 0;
+  SwitchHelperKind kind = SwitchHelperKind::ArmccSwitch8;
 
-  const size_t max_w = std::min<size_t>(avail / 4, 10);
+  const size_t max_w = std::min<size_t>(avail / 4, 12);
   for (size_t i = 1; i < max_w; ++i) {
     const uint32_t w = rd32(buf + i * 4);
-    // `cmp rIdx, r12` (0xE150000C | (rIdx << 16))
-    if ((w & 0xFFF0FFFFU) == 0xE150000CU) {
+    if ((w & 0xFFF0FFFFU) == 0xE150000CU) { // cmp rIdx, r12
       saw_cmp = true;
       idx_reg = static_cast<uint8_t>((w >> 16) & 0xFU);
     }
-    // `movcs rIdx, r12` (0x21A0000C | (rIdx << 12)) or `ldrbcc`/`ldrbcs`
     if ((w & 0xFFFF0FFFU) == 0x21A0000CU || (w & 0x0FF00000U) == 0x07D00000U) {
       saw_clamp = true;
     }
-    // `ldrb r12, [lr, rIdx]` (0xE7DEC000 | rIdx) or `ldrbcc r12, [lr, rIdx]` (0x37DEC000)
+    // ldrb [lr, rIdx] (0x07DEC000)
     if ((w & 0x0FFFF000U) == 0x07DEC000U) {
-      saw_idx_ldrb = true;
+      saw_idx_load = true;
+      kind = SwitchHelperKind::ArmccSwitch8;
     }
-    // `add lr, lr, r12, lsl #1` (0xE08EE08C)
-    if (w == 0xE08EE08CU) {
+    // ldrh / ldrsh r12, [lr/r12, rIdx, lsl #1] (extra load/store: bits[27:25]=000, bit7=1, bit4=1, L=1)
+    if ((w & 0x0E10F090U) == 0x0010C090U && (((w >> 5) & 3U) == 1U || ((w >> 5) & 3U) == 3U)) {
+      saw_idx_load = true;
+      kind = SwitchHelperKind::ArmccSwitch16;
+    }
+    // ldr r12, [r12/lr, rIdx, lsl #2]
+    if ((w & 0x0FF0FF80U) == 0x0790C100U && (((w >> 16) & 0xFU) == 12U || ((w >> 16) & 0xFU) == 14U)) {
+      saw_idx_load = true;
+      kind = SwitchHelperKind::ArmccSwitch32;
+    }
+    // `add lr, lr, r12, lsl #1` (0xE08EE08C) or `add lr, lr, r12` (0xE08EE00C)
+    if (w == 0xE08EE08CU || w == 0xE08EE00CU) {
       saw_add_lr = true;
     }
     if (w == 0xE12FFF1EU) { // bx lr
-      if (saw_cmp && saw_clamp && saw_idx_ldrb && saw_add_lr && idx_reg <= 7U) {
-        return SwitchHelperInfo{addr, SwitchHelperKind::ArmccSwitch8, idx_reg};
+      if (saw_cmp && saw_clamp && saw_idx_load && saw_add_lr && idx_reg <= 7U) {
+        return SwitchHelperInfo{addr, kind, idx_reg};
       }
       return std::nullopt;
     }
@@ -209,44 +220,81 @@ bool is_valid_thumb_case_target(BinaryView* view, Architecture* thumb_arch, uint
 }
 
 // Extracts upper case count N for GCC `__gnu_thumb1_case_*` by scanning backward for
-// `cmp rIdx, #imm8` paired with unsigned range branch (`bhi`/`bcs`/`bls`/`bcc`).
+// `cmp rIdx, #imm8` (or `ldr rK, [pc, #imm]; cmp rIdx, rK`, tracking `mov r0, rS`)
+// paired with unsigned range branch (`bhi`/`bcs`/`bls`/`bcc`).
 std::optional<size_t> extract_gcc_case_count(BinaryView* view, uint64_t func_start, uint64_t call_addr,
                                              uint8_t idx_reg) {
   if (call_addr < 4 || idx_reg > 7) return std::nullopt;
-  const uint64_t scan_lo = std::max<uint64_t>(func_start, (call_addr >= 32) ? (call_addr - 32) : 0);
-  std::optional<uint8_t> cmp_imm;
+  const uint64_t scan_lo = std::max<uint64_t>(func_start, (call_addr >= 40) ? (call_addr - 40) : 0);
+  std::optional<size_t> cmp_val;
   bool inclusive = true;
   bool saw_branch = false;
+  uint8_t tracked_reg = idx_reg;
+  std::optional<uint8_t> pending_cmp_reg;
 
-  // Walk backward in 2-byte steps from `call_addr - 2` down to `scan_lo`.
   for (uint64_t a = call_addr - 2; a >= scan_lo; a -= 2) {
     uint16_t hw = 0;
     if (!read_u16(view, a, hw)) break;
+    // Skip second halfword of a 32-bit Thumb BL/BLX (`hw_prev` in 0xF000..0xF7FF).
+    if (a >= scan_lo + 2) {
+      uint16_t prev_hw = 0;
+      if (read_u16(view, a - 2, prev_hw) && prev_hw >= 0xF000U && prev_hw <= 0xF7FFU &&
+          ((hw & 0xF800U) == 0xF800U || (hw & 0xF801U) == 0xE800U)) {
+        a -= 2;
+        if (a < scan_lo + 2) break;
+        continue;
+      }
+    }
+
     const uint16_t op = hw & 0xFF00U;
+    // `mov r0, rS` (high-reg form 0x4600) does not affect flags and may be scheduled between cmp and b<cond>.
+    if ((hw & 0xFF87U) == static_cast<uint16_t>(0x4600U | tracked_reg)) {
+      const uint8_t src = static_cast<uint8_t>((hw >> 3) & 0xFU);
+      if (src <= 7U) {
+        tracked_reg = src;
+        continue;
+      }
+    }
     if (!saw_branch) {
-      if (op == 0xD800U) { // bhi default -> cases 0 .. imm8 (count = imm8 + 1)
+      // Track `adds r0, rS, #0` (0x1C00 | (rS<<3) | r0) before BL.
+      if ((hw & 0xFFC7U) == static_cast<uint16_t>(0x1C00U | tracked_reg)) {
+        tracked_reg = static_cast<uint8_t>((hw >> 3) & 7U);
+      } else if (op == 0xD800U) {
         saw_branch = true;
         inclusive = true;
-      } else if (op == 0xD200U) { // bcs/bhs default -> cases 0 .. imm8 - 1 (count = imm8)
+      } else if (op == 0xD200U) {
         saw_branch = true;
         inclusive = false;
-      } else if (op == 0xD900U) { // bls switch -> cases 0 .. imm8 (count = imm8 + 1)
+      } else if (op == 0xD900U) {
         saw_branch = true;
         inclusive = true;
-      } else if (op == 0xD300U) { // bcc/blo switch -> cases 0 .. imm8 - 1 (count = imm8)
+      } else if (op == 0xD300U) {
         saw_branch = true;
         inclusive = false;
       }
-    } else if (op == static_cast<uint16_t>(0x2800U | (idx_reg << 8))) {
-      cmp_imm = static_cast<uint8_t>(hw & 0xFFU);
+    } else if (pending_cmp_reg) {
+      // Look for `ldr rK, [pc, #imm8*4]` (0x4800 | (rK<<8) | imm8) loading bound > 255.
+      if ((hw & 0xFF00U) == static_cast<uint16_t>(0x4800U | (*pending_cmp_reg << 8))) {
+        const uint64_t lit_addr = ((a + 4ULL) & ~3ULL) + static_cast<uint64_t>(hw & 0xFFU) * 4ULL;
+        uint32_t lit = 0;
+        if (read_u32(view, lit_addr, lit) && lit <= 1024U) {
+          cmp_val = lit;
+          break;
+        }
+      }
+    } else if (op == static_cast<uint16_t>(0x2800U | (tracked_reg << 8))) {
+      cmp_val = static_cast<size_t>(hw & 0xFFU);
       break;
+    } else if ((hw & 0xFFC7U) == static_cast<uint16_t>(0x4280U | tracked_reg)) {
+      // `cmp rTracked, rK` (for N > 255 loaded from literal pool).
+      pending_cmp_reg = static_cast<uint8_t>((hw >> 3) & 7U);
     }
     if (a < scan_lo + 2) break;
   }
 
-  if (!cmp_imm) return std::nullopt;
-  const size_t count = inclusive ? (static_cast<size_t>(*cmp_imm) + 1U) : static_cast<size_t>(*cmp_imm);
-  if (count == 0 || count > 256) return std::nullopt;
+  if (!cmp_val) return std::nullopt;
+  const size_t count = inclusive ? (*cmp_val + 1U) : *cmp_val;
+  if (count == 0 || count > 1024) return std::nullopt;
   return count;
 }
 
@@ -281,11 +329,19 @@ std::vector<SwitchHelperInfo> detect_and_store_switch_helpers(BinaryView* view) 
     }
   };
 
-  // 1. Check existing symbols first (zero-cost).
+  // 1. Check existing symbols first, inspecting live bytes to recover non-r0 index registers.
   for (const auto& sym : view->GetSymbols()) {
     if (!sym) continue;
     if (auto kind = match_helper_symbol_name(sym->GetShortName())) {
-      record({sym->GetAddress() & ~1ULL, *kind, 0});
+      const uint64_t addr = sym->GetAddress() & ~1ULL;
+      uint8_t probe[48];
+      uint8_t idx_reg = 0;
+      const size_t got = view->Read(probe, addr, sizeof(probe));
+      if (got >= 16) {
+        if (auto info = match_armcc_thumb_helper(probe, got, addr)) idx_reg = info->index_reg;
+        else if (auto info = match_armcc_arm_helper(probe, got, addr)) idx_reg = info->index_reg;
+      }
+      record({addr, *kind, idx_reg});
     }
   }
 
@@ -331,7 +387,7 @@ std::vector<SwitchHelperInfo> detect_and_store_switch_helpers(BinaryView* view) 
             continue;
           }
         }
-        if (((off + i) & 3ULL) == 0ULL && i + 24 <= got && (hw == 0xC001U)) {
+        if (((off + i) & 3ULL) == 0ULL && i + 24 <= got && (hw == 0xC001U || hw == 0xC003U)) {
           if (auto info = match_armcc_arm_helper(chunk.data() + i, got - i, off + i)) {
             record(*info);
             continue;
@@ -399,25 +455,30 @@ std::optional<ParsedSwitchTable> parse_switch_table(BinaryView* view, Architectu
     case SwitchHelperKind::ArmccSwitch16: {
       const uint64_t tbl = call_addr + 4;
       uint16_t n = 0;
-      if (!read_u16(view, tbl, n) || n == 0 || n > 256) return std::nullopt;
+      if (!read_u16(view, tbl, n) || n == 0 || n > 1024) return std::nullopt;
       out.table_addr = tbl;
       out.elem_size = 2;
       out.elem_signed = true;
       out.table_bytes = (static_cast<size_t>(n) + 2U) * 2U;
       out.case_targets.reserve(n);
+      auto inside_table = [&](uint64_t t) { return t >= tbl && t < tbl + out.table_bytes; };
       for (size_t i = 0; i < n; ++i) {
         uint16_t raw = 0;
         if (!read_u16(view, tbl + 2 + i * 2, raw)) return std::nullopt;
         const int64_t off = static_cast<int16_t>(raw);
         const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(tbl) + off * 2);
-        if (!is_valid_thumb_case_target(view, thumb_arch, target, seg_start, seg_end)) return std::nullopt;
+        if (inside_table(target) || !is_valid_thumb_case_target(view, thumb_arch, target, seg_start, seg_end)) {
+          return std::nullopt;
+        }
         out.case_targets.push_back(target);
       }
       uint16_t def_raw = 0;
       if (!read_u16(view, tbl + 2 + n * 2, def_raw)) return std::nullopt;
       const uint64_t def_target =
           static_cast<uint64_t>(static_cast<int64_t>(tbl) + static_cast<int64_t>(static_cast<int16_t>(def_raw)) * 2);
-      if (!is_valid_thumb_case_target(view, thumb_arch, def_target, seg_start, seg_end)) return std::nullopt;
+      if (inside_table(def_target) || !is_valid_thumb_case_target(view, thumb_arch, def_target, seg_start, seg_end)) {
+        return std::nullopt;
+      }
       out.default_target = def_target;
       return out;
     }
@@ -425,24 +486,29 @@ std::optional<ParsedSwitchTable> parse_switch_table(BinaryView* view, Architectu
     case SwitchHelperKind::ArmccSwitch32: {
       const uint64_t tbl = (call_addr + 4 + 3) & ~3ULL;
       uint32_t n = 0;
-      if (!read_u32(view, tbl, n) || n == 0 || n > 256) return std::nullopt;
+      if (!read_u32(view, tbl, n) || n == 0 || n > 1024) return std::nullopt;
       out.table_addr = tbl;
       out.elem_size = 4;
       out.elem_signed = true;
       out.table_bytes = (static_cast<size_t>(n) + 2U) * 4U;
       out.case_targets.reserve(n);
+      auto inside_table = [&](uint64_t t) { return t >= tbl && t < tbl + out.table_bytes; };
       for (size_t i = 0; i < n; ++i) {
         uint32_t raw = 0;
         if (!read_u32(view, tbl + 4 + i * 4, raw)) return std::nullopt;
         const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(tbl) + static_cast<int32_t>(raw)) & ~1ULL;
-        if (!is_valid_thumb_case_target(view, thumb_arch, target, seg_start, seg_end)) return std::nullopt;
+        if (inside_table(target) || !is_valid_thumb_case_target(view, thumb_arch, target, seg_start, seg_end)) {
+          return std::nullopt;
+        }
         out.case_targets.push_back(target);
       }
       uint32_t def_raw = 0;
       if (!read_u32(view, tbl + 4 + n * 4, def_raw)) return std::nullopt;
       const uint64_t def_target =
           static_cast<uint64_t>(static_cast<int64_t>(tbl) + static_cast<int32_t>(def_raw)) & ~1ULL;
-      if (!is_valid_thumb_case_target(view, thumb_arch, def_target, seg_start, seg_end)) return std::nullopt;
+      if (inside_table(def_target) || !is_valid_thumb_case_target(view, thumb_arch, def_target, seg_start, seg_end)) {
+        return std::nullopt;
+      }
       out.default_target = def_target;
       return out;
     }
@@ -485,7 +551,10 @@ std::optional<ParsedSwitchTable> parse_switch_table(BinaryView* view, Architectu
           delta = static_cast<int64_t>(static_cast<int32_t>(w));
         }
         const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(tbl) + delta) & ~1ULL;
-        if (!is_valid_thumb_case_target(view, thumb_arch, target, seg_start, seg_end)) return std::nullopt;
+        if ((target >= tbl && target < tbl + out.table_bytes) ||
+            !is_valid_thumb_case_target(view, thumb_arch, target, seg_start, seg_end)) {
+          return std::nullopt;
+        }
         out.case_targets.push_back(target);
       }
       return out;

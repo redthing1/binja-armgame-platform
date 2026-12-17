@@ -103,4 +103,75 @@ TEST_CASE("GBA discovery finds 0x03007FFC IRQ vector, referenced pointer-table t
   CHECK_MSG(found_copy_tag, "expected IWRAM copy tag on BIOS_CpuFastSet site, hlil:\n" << dump_hlil(init_fn));
 }
 
+TEST_CASE("GBA copy tagging runs after svcWrappers, handles split DMA3CNT_L/H, and rejects DMA3 fill mode") {
+  auto gbaArm = Platform::GetByName("gba-arm");
+  REQUIRE(gbaArm != nullptr);
+
+  const uint64_t base = 0x08000000;
+  std::vector<uint8_t> rom(0x400, 0);
+
+  // Unnamed BIOS_CpuFastSet wrapper @ +0x60: `swi #0x0C0000; bx lr`
+  put32(rom, 0x60, {0xEF0C0000, 0xE12FFF1E});
+
+  // Caller @ +0x80:
+  //   1) Calls unnamed wrapper @ +0x60 (auto-named BIOS_CpuFastSet by svcWrappers) for ROM 0x08000340 -> IWRAM 0x03000100 (32B)
+  //   2) Split DMA3CNT_L + DMA3CNT_H (0x8400 = enable + 32-bit + src_inc) for ROM 0x08000380 -> IWRAM 0x03000200 (64B)
+  //   3) Combined DMA3CNT with SRC_FIXED bit 24 (0x85000010) to IWRAM 0x03000300 (must NOT be tagged!)
+  put32(rom, 0x80, {
+      0xE92D4000, // +0x80: push {lr}
+      0xE59F0044, // +0x84: ldr r0, [0xD0] = 0x08000340
+      0xE59F1044, // +0x88: ldr r1, [0xD4] = 0x03000100
+      0xE3A02008, // +0x8C: mov r2, #8 (32 bytes)
+      0xEBFFFFF2, // +0x90: bl +0x60 (BIOS_CpuFastSet)
+      0xE59F303C, // +0x94: ldr r3, [0xD8] = 0x040000D4 (REG_DMA3SAD)
+      0xE59F003C, // +0x98: ldr r0, [0xDC] = 0x08000380
+      0xE59F103C, // +0x9C: ldr r1, [0xE0] = 0x03000200
+      0xE5830000, // +0xA0: str r0, [r3, #0]
+      0xE5831004, // +0xA4: str r1, [r3, #4]
+      0xE3A02010, // +0xA8: mov r2, #0x10 (16 words = 64B)
+      0xE1C320B8, // +0xAC: strh r2, [r3, #8]  (DMA3CNT_L)
+      0xE3A02B21, // +0xB0: mov r2, #0x8400    (enable | 32-bit)
+      0xE1C320BA, // +0xB4: strh r2, [r3, #10] (DMA3CNT_H)
+      0xE5830000, // +0xB8: str r0, [r3, #0]   (rewrite valid ROM DMA3SAD so SRC_FIXED guard is exercised!)
+      0xE59F1020, // +0xBC: ldr r1, [0xE4] = 0x03000300
+      0xE5831004, // +0xC0: str r1, [r3, #4]
+      0xE59F201C, // +0xC4: ldr r2, [0xE8] = 0x85000010 (SRC_FIXED fill mode!)
+      0xE5832008, // +0xC8: str r2, [r3, #8]
+      0xE8BD8000, // +0xCC: pop {pc}
+      0x08000340, // +0xD0
+      0x03000100, // +0xD4
+      0x040000D4, // +0xD8
+      0x08000380, // +0xDC
+      0x03000200, // +0xE0
+      0x03000300, // +0xE4
+      0x85000010, // +0xE8
+  });
+
+  auto view = make_view(gbaArm, base, rom);
+  view->AddAutoSegment(0x03000000, 0x8000, 0, 0, SegmentReadable | SegmentWritable | SegmentExecutable);
+  view->AddAutoSegment(0x04000000, 0x400, 0, 0, SegmentReadable | SegmentWritable);
+  view->AddFunctionForAnalysis(gbaArm, base + 0x80);
+  view->UpdateAnalysisAndWait();
+
+  auto wrap_sym = view->GetSymbolByAddress(base + 0x60);
+  CHECK_MSG(wrap_sym && wrap_sym->GetShortName().rfind("BIOS_CpuFastSet", 0) == 0,
+            "expected unnamed wrapper to be auto-named BIOS_CpuFastSet");
+
+  auto fn = view->GetAnalysisFunction(gbaArm, base + 0x80);
+  REQUIRE(fn != nullptr);
+  bool found_wrap_tag = false;
+  bool found_dma3_split_tag = false;
+  bool found_fill_tag = false;
+  for (const auto& tref : fn->GetAutoAddressTagsInRange(gbaArm->GetArchitecture(), base + 0x80, base + 0xD0)) {
+    if (!tref.tag) continue;
+    const std::string d = tref.tag->GetData();
+    if (d.find("ROM 0x8000340 -> IWRAM 0x3000100 (32 bytes)") != std::string::npos) found_wrap_tag = true;
+    if (d.find("ROM 0x8000380 -> IWRAM 0x3000200 (64 bytes)") != std::string::npos) found_dma3_split_tag = true;
+    if (d.find("0x3000300") != std::string::npos) found_fill_tag = true;
+  }
+  CHECK_MSG(found_wrap_tag, "expected copy tag on auto-named BIOS_CpuFastSet wrapper call:\n" << dump_hlil(fn));
+  CHECK_MSG(found_dma3_split_tag, "expected copy tag on split DMA3CNT_L/H:\n" << dump_hlil(fn));
+  CHECK_MSG(!found_fill_tag, "DMA3 SRC_FIXED fill mode must NOT be tagged as a ROM->RAM copy!");
+}
+
 } // namespace

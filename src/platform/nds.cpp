@@ -29,7 +29,11 @@ class NdsPlatform : public Platform {
   }
 };
 
-void register_nds_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<CallingConvention> swiCc, bool isArm9) {
+Ref<Type> const_ptr(size_t width, Ref<Type> pointee) {
+  return Type::PointerType(width, TypeBuilder(std::move(pointee)).SetConst(true).Finalize());
+}
+
+void register_nds_syscalls(Ref<Architecture> arch, Ref<Platform> plat, bool isArm9) {
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "SYSCALLS");
   tl->AddPlatform(plat);
 
@@ -40,7 +44,17 @@ void register_nds_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Calli
   auto u32 = Type::IntegerType(4, false);
   auto i32 = Type::IntegerType(4, true);
   auto pvoid = Type::PointerType(4, v);
-  auto pcvoid = Type::PointerType(4, Type::VoidType(), true);
+  auto pcvoid = const_ptr(4, v);
+
+  StructureBuilder unpack;
+  unpack.AddMemberAtOffset(u16, "src_len", 0x00);
+  unpack.AddMemberAtOffset(u8, "src_bit_width", 0x02);
+  unpack.AddMemberAtOffset(u8, "dst_bit_width", 0x03);
+  unpack.AddMemberAtOffset(u32, "data_offset_and_zero_flag", 0x04);
+  unpack.SetWidth(0x08);
+  auto unpackTy = Type::StructureType(unpack.Finalize());
+  tl->AddNamedType(QualifiedName("NdsBitUnPackParam"), unpackTy);
+  auto pUnpack = const_ptr(4, Type::NamedType(QualifiedName("NdsBitUnPackParam"), unpackTy));
 
   StructureBuilder divSb;
   divSb.AddMemberAtOffset(i32, "quot", 0);
@@ -55,7 +69,7 @@ void register_nds_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Calli
                  std::initializer_list<std::pair<const char*, Ref<Type>>> args, bool noreturn = false) {
     std::vector<FunctionParameter> params;
     for (const auto& [pname, ptype] : args) params.emplace_back(pname, ptype);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), swiCc, params);
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, params);
     tb.SetSystemCall(true, id);
     if (noreturn) tb.SetFunctionCanReturn(false);
     tl->AddNamedObject(QualifiedName(name), tb.Finalize());
@@ -73,7 +87,7 @@ void register_nds_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Calli
   add(0x0D, "BIOS_Sqrt", u16, {{"value", u32}});
   add(0x0E, "BIOS_GetCRC16", u16, {{"initial", u16}, {"buf", pcvoid}, {"length", u32}});
   add(0x0F, "BIOS_IsDebugger", u32, {});
-  add(0x10, "BIOS_BitUnPack", v, {{"src", pcvoid}, {"dst", pvoid}, {"info", pcvoid}});
+  add(0x10, "BIOS_BitUnPack", v, {{"src", pcvoid}, {"dst", pvoid}, {"info", pUnpack}});
   add(0x11, "BIOS_LZ77UnCompWram", v, {{"src", pcvoid}, {"dst", pvoid}});
   add(0x12, "BIOS_LZ77UnCompVram", i32,
       {{"src", pcvoid}, {"dst", pvoid}, {"param", pvoid}, {"callbacks", pcvoid}});
@@ -93,6 +107,7 @@ void register_nds_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Calli
     add(0x1A, "BIOS_GetSineTable", i16, {{"index", i32}});
     add(0x1B, "BIOS_GetPitchTable", u16, {{"index", i32}});
     add(0x1C, "BIOS_GetVolumeTable", u8, {{"index", i32}});
+    add(0x1D, "BIOS_GetBootProcs", u32, {});
     add(0x1F, "BIOS_CustomHalt", v, {{"reserved0", u32}, {"reserved1", u32}, {"mode", u8}});
   }
 
@@ -113,19 +128,21 @@ void register_nds_platforms(Ref<Architecture> arm5, Ref<Architecture> thumb5,
   auto* nds9 = new NdsPlatform(arm5, "nds-arm9", "armv5te-none-eabi");
   nds9->RegisterDefaultCallingConvention(arm9Cc);
   nds9->RegisterCdeclCallingConvention(arm9Cc);
+  nds9->RegisterCallingConvention(arm9Swi);
   nds9->SetSystemCallConvention(arm9Swi);
   Platform::Register("nds", nds9);
 
   auto* nds9Thumb = new NdsPlatform(thumb5, "nds-arm9-thumb", "armv5te-none-eabi");
   nds9Thumb->RegisterDefaultCallingConvention(thumb9Cc);
   nds9Thumb->RegisterCdeclCallingConvention(thumb9Cc);
+  nds9Thumb->RegisterCallingConvention(thumb9Swi);
   nds9Thumb->SetSystemCallConvention(thumb9Swi);
   Platform::Register("nds", nds9Thumb);
 
   nds9->AddRelatedPlatform(thumb5, nds9Thumb);
   nds9Thumb->AddRelatedPlatform(arm5, nds9);
-  register_nds_syscalls(arm5, nds9, arm9Swi, true);
-  register_nds_syscalls(thumb5, nds9Thumb, thumb9Swi, true);
+  register_nds_syscalls(arm5, nds9, true);
+  register_nds_syscalls(thumb5, nds9Thumb, true);
 
   // NDS ARM7 (ARMv4T)
   auto arm7Cc = arm4->GetDefaultCallingConvention();
@@ -136,19 +153,21 @@ void register_nds_platforms(Ref<Architecture> arm5, Ref<Architecture> thumb5,
   auto* nds7 = new NdsPlatform(arm4, "nds-arm7", "armv4t-none-eabi");
   nds7->RegisterDefaultCallingConvention(arm7Cc);
   nds7->RegisterCdeclCallingConvention(arm7Cc);
+  nds7->RegisterCallingConvention(arm7Swi);
   nds7->SetSystemCallConvention(arm7Swi);
   Platform::Register("nds", nds7);
 
   auto* nds7Thumb = new NdsPlatform(thumb4, "nds-arm7-thumb", "armv4t-none-eabi");
   nds7Thumb->RegisterDefaultCallingConvention(thumb7Cc);
   nds7Thumb->RegisterCdeclCallingConvention(thumb7Cc);
+  nds7Thumb->RegisterCallingConvention(thumb7Swi);
   nds7Thumb->SetSystemCallConvention(thumb7Swi);
   Platform::Register("nds", nds7Thumb);
 
   nds7->AddRelatedPlatform(thumb4, nds7Thumb);
   nds7Thumb->AddRelatedPlatform(arm4, nds7);
-  register_nds_syscalls(arm4, nds7, arm7Swi, false);
-  register_nds_syscalls(thumb4, nds7Thumb, thumb7Swi, false);
+  register_nds_syscalls(arm4, nds7, false);
+  register_nds_syscalls(thumb4, nds7Thumb, false);
 }
 
 } // namespace armgame::platform

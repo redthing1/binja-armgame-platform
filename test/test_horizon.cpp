@@ -245,10 +245,52 @@ TEST_CASE("Switch NX64 SVC wrappers and CMIF SFCI IPC annotation work end-to-end
   auto caller = view->GetAnalysisFunction(nx64, base + 0x00);
   REQUIRE(caller != nullptr);
   bool found_cmif = false;
+  bool found_dup_generic = false;
   for (const auto& tref : caller->GetAutoAddressTagsInRange(nx64->GetArchitecture(), base, base + 0x40)) {
-    if (tref.tag && tref.tag->GetData() == "CMIF cmd 0x1e") found_cmif = true;
+    if (!tref.tag) continue;
+    if (tref.tag->GetData() == "CMIF cmd 0x1e") found_cmif = true;
+    if (tref.tag->GetData() == "CMIF request") found_dup_generic = true;
   }
   CHECK_MSG(found_cmif, "expected 'CMIF cmd 0x1e' tag on NX64 caller, hlil:\n" << dump_hlil(caller));
+  CHECK_MSG(!found_dup_generic, "must NOT emit duplicate generic 'CMIF request' alongside 'CMIF cmd 0x1e'");
+
+  // Verify NxCmifOutHeader.result is a resolved 4-byte NxResult NamedTypeReference!
+  auto cmif_out = view->GetTypeByName(QualifiedName("NxCmifOutHeader"));
+  REQUIRE(cmif_out && cmif_out->GetStructure());
+  bool found_nx_result_field = false;
+  for (const auto& m : cmif_out->GetStructure()->GetMembers()) {
+    if (m.name == "result" && m.type.GetValue() &&
+        m.type.GetValue()->GetString().find("NxResult") != std::string::npos) {
+      auto t = m.type.GetValue();
+      CHECK_MSG(t->GetWidth() == 4, "NxCmifOutHeader.result width must be 4, got " << t->GetWidth());
+      auto ntr = t->GetNamedTypeReference();
+      CHECK_MSG(ntr != nullptr && view->GetTypeByRef(ntr) != nullptr,
+                "NxCmifOutHeader.result NamedTypeReference must resolve on BinaryView!");
+      found_nx_result_field = true;
+    }
+  }
+  CHECK_MSG(found_nx_result_field, "NxCmifOutHeader.result must be typed as NxResult");
+
+  // Verify Switch C wrapper overrides for 0x2E, 0x2F, 0x54 (real C wrappers saving out-ptrs & storing post-SVC)!
+  std::vector<uint8_t> wcode(0x80, 0);
+  // +0x00: svcGetDebugFutureThreadInfo (0x2E): `str x0,[sp,#-16]!; svc #0x2E; ldr x3,[sp],#16; str x1,[x3]; ret`
+  put32(wcode, 0x00, {0xF81F0FE0, 0xD40005C1, 0xF84107E3, 0xF9000061, 0xD65F03C0});
+  // +0x20: svcGetLastThreadInfo (0x2F): `str x0,[sp,#-16]!; svc #0x2F; ldr x3,[sp],#16; str x1,[x3]; ret`
+  put32(wcode, 0x20, {0xF81F0FE0, 0xD40005E1, 0xF84107E3, 0xF9000061, 0xD65F03C0});
+  // +0x40: svcQueryPhysicalAddress (0x54): `str x0,[sp,#-16]!; svc #0x54; ldr x3,[sp],#16; stp x1,x2,[x3]; ret`
+  put32(wcode, 0x40, {0xF81F0FE0, 0xD4000A81, 0xF84107E3, 0xA9000861, 0xD65F03C0});
+  auto wv = make_view(nx64, base, wcode);
+  wv->AddFunctionForAnalysis(nx64, base + 0x00);
+  wv->AddFunctionForAnalysis(nx64, base + 0x20);
+  wv->AddFunctionForAnalysis(nx64, base + 0x40);
+  wv->UpdateAnalysisAndWait();
+  auto f2e = wv->GetAnalysisFunction(nx64, base + 0x00);
+  auto f2f = wv->GetAnalysisFunction(nx64, base + 0x20);
+  auto f54 = wv->GetAnalysisFunction(nx64, base + 0x40);
+  REQUIRE(f2e && f2f && f54);
+  CHECK_MSG(f2e->GetType()->GetParameters().size() == 4, "svcGetDebugFutureThreadInfo C wrapper should have 4 params");
+  CHECK_MSG(f2f->GetType()->GetParameters().size() == 3, "svcGetLastThreadInfo C wrapper should have 3 params");
+  CHECK_MSG(f54->GetType()->GetParameters().size() == 2, "svcQueryPhysicalAddress C wrapper should have 2 params");
 }
 
 TEST_CASE("Switch NX64 local PLT veneers resolve directly and annotate 64-bit packed SFCI CMIF requests") {

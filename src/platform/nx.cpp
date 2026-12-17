@@ -51,7 +51,11 @@ Ref<Type> add_out_struct(Ref<TypeLibrary> tl, const char* name,
   return Type::NamedType(QualifiedName(name), st);
 }
 
-void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<CallingConvention> svcCc) {
+Ref<Type> const_ptr(size_t width, Ref<Type> pointee) {
+  return Type::PointerType(width, TypeBuilder(std::move(pointee)).SetConst(true).Finalize());
+}
+
+void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "SYSCALLS");
   tl->AddPlatform(plat);
 
@@ -62,10 +66,10 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   auto u64 = Type::IntegerType(8, false);
   auto i64 = Type::IntegerType(8, true);
   auto pvoid = Type::PointerType(8, v);
-  auto pcvoid = Type::PointerType(8, Type::VoidType(), true);
-  auto pcchar = Type::PointerType(8, Type::IntegerType(1, true), true);
+  auto pcvoid = const_ptr(8, v);
+  auto pcchar = const_ptr(8, Type::IntegerType(1, true));
   auto pu32 = Type::PointerType(8, u32);
-  auto pcu32 = Type::PointerType(8, u32, true);
+  auto pcu32 = const_ptr(8, u32);
   auto pu64 = Type::PointerType(8, u64);
 
   // Single source of truth for NxResult & NxHandle inside SYSCALLS.
@@ -73,7 +77,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   auto resT = Type::NamedType(QualifiedName("NxResult"), u32);
   tl->AddNamedType(QualifiedName("NxHandle"), u32);
   auto handleT = Type::NamedType(QualifiedName("NxHandle"), u32);
-  auto pchandle = Type::PointerType(8, handleT, true);
+  auto pchandle = const_ptr(8, handleT);
 
   auto outHandle = add_out_struct(tl, "NxSvcHandleOut", {{"res", resT, 0}, {"handle", handleT, 4}}, 8);
   auto outHandlePair = add_out_struct(
@@ -115,9 +119,10 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
                                    {"x7", u64, 56}},
                                   64);
 
+  // Always bind full-width x0..x7 (matching Nx64SvcCallingConvention::GetIntegerArgumentRegisters);
+  // using sub-registers w0..w7 causes BN 6.0 to silently reject custom parameter locations!
   auto rx = [&](const char* name, Ref<Type> type, int reg_num) {
-    const std::string rname = (type->GetWidth() <= 4) ? ("w" + std::to_string(reg_num))
-                                                      : ("x" + std::to_string(reg_num));
+    const std::string rname = "x" + std::to_string(reg_num);
     return FunctionParameter(name, std::move(type), CustomLocationSource,
                              ValueLocation(Variable::Register(arch->GetRegisterByName(rname))));
   };
@@ -125,7 +130,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   auto add = [&](uint32_t id, const char* name, Ref<Type> ret,
                  std::initializer_list<FunctionParameter> params, bool noreturn = false) {
     std::vector<FunctionParameter> pvec(params);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), svcCc, pvec);
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, pvec);
     // arch_arm64 encodes `svc #imm` into FAKEREG_SYSCALL_INFO as `0x40000000 | imm`.
     tb.SetSystemCall(true, 0x40000000U | id);
     if (noreturn) tb.SetFunctionCanReturn(false);
@@ -150,7 +155,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x0D, "svcSetThreadPriority", resT, {rx("thread", handleT, 0), rx("priority", u32, 1)});
   add(0x0E, "svcGetThreadCoreMask", outCoreMask, {rx("thread", handleT, 2)});
   add(0x0F, "svcSetThreadCoreMask", resT,
-      {rx("thread", handleT, 0), rx("preferred_core", i32, 1), rx("affinity_mask", u32, 2)});
+      {rx("thread", handleT, 0), rx("preferred_core", i32, 1), rx("affinity_mask", u64, 2)});
   add(0x10, "svcGetCurrentProcessorNumber", u32, {});
   add(0x11, "svcSignalEvent", resT, {rx("event", handleT, 0)});
   add(0x12, "svcClearEvent", resT, {rx("event", handleT, 0)});
@@ -195,7 +200,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x32, "svcSetThreadActivity", resT, {rx("thread", handleT, 0), rx("paused", u32, 1)});
   add(0x33, "svcGetThreadContext3", resT, {rx("ctx", pvoid, 0), rx("thread", handleT, 1)});
   add(0x34, "svcWaitForAddress", resT,
-      {rx("address", pvoid, 0), rx("arb_type", u32, 1), rx("value", i64, 2), rx("timeout", i64, 3)});
+      {rx("address", pvoid, 0), rx("arb_type", u32, 1), rx("value", u32, 2), rx("timeout", i64, 3)});
   add(0x35, "svcSignalToAddress", resT,
       {rx("address", pvoid, 0), rx("signal_type", u32, 1), rx("value", i32, 2), rx("count", i32, 3)});
   add(0x36, "svcSynchronizePreemptionState", v, {});
@@ -204,6 +209,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x3A, "svcCreateIoRegion", outHandle,
       {rx("io_pool", handleT, 1), rx("phys_addr", u64, 2), rx("size", u64, 3),
        rx("mem_mapping", u32, 4), rx("perm", u32, 5)});
+  add(0x3B, "svcDumpInfo", v, {rx("dump_type", u32, 0), rx("arg0", u64, 1)});
   add(0x3C, "svcKernelDebug", v,
       {rx("debug_type", u32, 0), rx("arg0", u64, 1), rx("arg1", u64, 2), rx("arg2", u64, 3)});
   add(0x3D, "svcChangeKernelTraceState", v, {rx("state", u32, 0)});
@@ -311,7 +317,7 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   tl->Register();
 }
 
-void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<CallingConvention> svcCc) {
+void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
   using namespace armv7;
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "SYSCALLS");
   tl->AddPlatform(plat);
@@ -323,17 +329,17 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   auto u64 = Type::IntegerType(8, false);
   auto i64 = Type::IntegerType(8, true);
   auto pvoid = Type::PointerType(4, v);
-  auto pcvoid = Type::PointerType(4, Type::VoidType(), true);
-  auto pcchar = Type::PointerType(4, Type::IntegerType(1, true), true);
+  auto pcvoid = const_ptr(4, v);
+  auto pcchar = const_ptr(4, Type::IntegerType(1, true));
   auto pu32 = Type::PointerType(4, u32);
-  auto pcu32 = Type::PointerType(4, u32, true);
+  auto pcu32 = const_ptr(4, u32);
   auto pu64 = Type::PointerType(4, u64);
 
   tl->AddNamedType(QualifiedName("NxResult"), u32);
   auto resT = Type::NamedType(QualifiedName("NxResult"), u32);
   tl->AddNamedType(QualifiedName("NxHandle"), u32);
   auto handleT = Type::NamedType(QualifiedName("NxHandle"), u32);
-  auto pchandle = Type::PointerType(4, handleT, true);
+  auto pchandle = const_ptr(4, handleT);
 
   auto outHandle = add_out_struct(tl, "NxSvcHandleOut", {{"res", resT, 0}, {"handle", handleT, 4}}, 8);
   auto outHandlePair = add_out_struct(
@@ -343,6 +349,37 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   auto outU64 = add_out_struct(tl, "NxSvcU64Out", {{"res", resT, 0}, {"value", u64, 4}}, 12);
   auto outI64 = add_out_struct(tl, "NxSvcI64Out", {{"res", resT, 0}, {"value", i64, 4}}, 12);
   auto outPtr = add_out_struct(tl, "NxSvcPtrOut", {{"res", resT, 0}, {"addr", pvoid, 4}}, 8);
+  auto outCoreMask = add_out_struct(
+      tl, "NxSvcCoreMaskOut", {{"res", resT, 0}, {"preferred_core", i32, 4}, {"affinity_mask", u64, 8}}, 16);
+  auto outQueryMap = add_out_struct(
+      tl, "NxSvcQueryMapOut", {{"res", resT, 0}, {"virt_addr", u32, 4}, {"size", u32, 8}}, 12);
+  auto outQueryPhys = add_out_struct(
+      tl, "NxSvcQueryPhysOut",
+      {{"res", resT, 0}, {"phys_addr", u64, 4}, {"virt_addr", u32, 12}, {"size", u32, 16}}, 20);
+  auto outDebugParam = add_out_struct(
+      tl, "NxSvcDebugParamOut", {{"res", resT, 0}, {"out64", u64, 4}, {"out32", u32, 12}}, 16);
+  auto outFutureThread = add_out_struct(
+      tl, "NxSvcFutureThreadOut",
+      {{"res", resT, 0}, {"fp", u32, 4}, {"sp", u32, 8}, {"lr", u32, 12}, {"pc", u32, 16}, {"tid", u64, 20}}, 28);
+  auto outLastThread = add_out_struct(tl, "NxSvcLastThreadOut",
+                                      {{"res", resT, 0},
+                                       {"fp", u32, 4},
+                                       {"sp", u32, 8},
+                                       {"lr", u32, 12},
+                                       {"pc", u32, 16},
+                                       {"tls", u32, 20},
+                                       {"flags", u32, 24}},
+                                      28);
+  auto outSecmon = add_out_struct(tl, "NxSvcSecmonOut",
+                                  {{"r0", u32, 0},
+                                   {"r1", u32, 4},
+                                   {"r2", u32, 8},
+                                   {"r3", u32, 12},
+                                   {"r4", u32, 16},
+                                   {"r5", u32, 20},
+                                   {"r6", u32, 24},
+                                   {"r7", u32, 28}},
+                                  32);
 
   auto rr = [&](const char* name, Ref<Type> type, uint32_t reg) {
     return FunctionParameter(name, std::move(type), CustomLocationSource,
@@ -359,7 +396,7 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   auto add = [&](uint32_t id, const char* name, Ref<Type> ret,
                  std::initializer_list<FunctionParameter> params, bool noreturn = false) {
     std::vector<FunctionParameter> pvec(params);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), svcCc, pvec);
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, pvec);
     tb.SetSystemCall(true, id);
     if (noreturn) tb.SetFunctionCanReturn(false);
     tl->AddNamedObject(QualifiedName(name), tb.Finalize());
@@ -382,7 +419,7 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x0B, "svcSleepThread", v, {rp("ns", i64, REG_R0, REG_R1)});
   add(0x0C, "svcGetThreadPriority", outI32, {rr("thread", handleT, REG_R1)});
   add(0x0D, "svcSetThreadPriority", resT, {rr("thread", handleT, REG_R0), rr("priority", u32, REG_R1)});
-  add(0x0E, "svcGetThreadCoreMask", outU64, {rr("thread", handleT, REG_R2)});
+  add(0x0E, "svcGetThreadCoreMask", outCoreMask, {rr("thread", handleT, REG_R2)});
   add(0x0F, "svcSetThreadCoreMask", resT,
       {rr("thread", handleT, REG_R0), rr("preferred_core", i32, REG_R1), rp("affinity_mask", u64, REG_R2, REG_R3)});
   add(0x10, "svcGetCurrentProcessorNumber", u32, {});
@@ -424,21 +461,24 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x2B, "svcFlushDataCache", resT, {rr("address", pvoid, REG_R0), rr("size", u32, REG_R1)});
   add(0x2C, "svcMapPhysicalMemory", resT, {rr("address", pvoid, REG_R0), rr("size", u32, REG_R1)});
   add(0x2D, "svcUnmapPhysicalMemory", resT, {rr("address", pvoid, REG_R0), rr("size", u32, REG_R1)});
-  add(0x2E, "svcGetDebugFutureThreadInfo", resT, {rr("debug", handleT, REG_R2), rp("ns", i64, REG_R0, REG_R3)});
-  add(0x2F, "svcGetLastThreadInfo", resT, {});
+  add(0x2E, "svcGetDebugFutureThreadInfo", outFutureThread, {rr("debug", handleT, REG_R2), rp("ns", i64, REG_R0, REG_R3)});
+  add(0x2F, "svcGetLastThreadInfo", outLastThread, {});
   add(0x30, "svcGetResourceLimitLimitValue", outI64, {rr("reslimit", handleT, REG_R1), rr("which", u32, REG_R2)});
   add(0x31, "svcGetResourceLimitCurrentValue", outI64, {rr("reslimit", handleT, REG_R1), rr("which", u32, REG_R2)});
   add(0x32, "svcSetThreadActivity", resT, {rr("thread", handleT, REG_R0), rr("paused", u32, REG_R1)});
   add(0x33, "svcGetThreadContext3", resT, {rr("ctx", pvoid, REG_R0), rr("thread", handleT, REG_R1)});
   add(0x34, "svcWaitForAddress", resT,
-      {rr("address", pvoid, REG_R0), rr("arb_type", u32, REG_R1), rr("value", i32, REG_R2),
+      {rr("address", pvoid, REG_R0), rr("arb_type", u32, REG_R1), rr("value", u32, REG_R2),
        rp("timeout", i64, REG_R3, REG_R4)});
   add(0x35, "svcSignalToAddress", resT,
       {rr("address", pvoid, REG_R0), rr("signal_type", u32, REG_R1), rr("value", i32, REG_R2), rr("count", i32, REG_R3)});
   add(0x36, "svcSynchronizePreemptionState", v, {});
   add(0x37, "svcGetResourceLimitPeakValue", outI64, {rr("reslimit", handleT, REG_R1), rr("which", u32, REG_R2)});
   add(0x39, "svcCreateIoPool", outHandle, {rr("pool_type", u32, REG_R1)});
-  add(0x3A, "svcCreateIoRegion", outHandle, {rr("io_pool", handleT, REG_R1), rr("size", u32, REG_R2)});
+  add(0x3A, "svcCreateIoRegion", outHandle,
+      {rr("io_pool", handleT, REG_R1), rp("phys_addr", u64, REG_R2, REG_R3), rr("size", u32, REG_R0),
+       rr("mem_mapping", u32, REG_R4), rr("perm", u32, REG_R5)});
+  add(0x3B, "svcDumpInfo", v, {rr("dump_type", u32, REG_R0), rr("arg0", u32, REG_R1)});
   add(0x3C, "svcKernelDebug", v, {rr("debug_type", u32, REG_R0), rr("arg0", u32, REG_R1), rr("arg1", u32, REG_R2)});
   add(0x3D, "svcChangeKernelTraceState", v, {rr("state", u32, REG_R0)});
   add(0x40, "svcCreateSession", outHandlePair, {rr("is_light", b, REG_R2), rr("name", u32, REG_R3)});
@@ -448,7 +488,8 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
       {rr("handles", pchandle, REG_R1), rr("handle_count", i32, REG_R2), rr("reply_target", handleT, REG_R3),
        rp("timeout", u64, REG_R0, REG_R4)});
   add(0x44, "svcReplyAndReceiveWithUserBuffer", outI32,
-      {rr("usr_buffer", pvoid, REG_R1), rr("size", u32, REG_R2), rr("handles", pchandle, REG_R3)});
+      {rr("usr_buffer", pvoid, REG_R1), rr("size", u32, REG_R2), rr("handles", pchandle, REG_R3),
+       rr("handle_count", i32, REG_R0), rr("reply_target", handleT, REG_R4), rp("timeout", i64, REG_R5, REG_R6)});
   add(0x45, "svcCreateEvent", outHandlePair, {});
   add(0x46, "svcMapIoRegion", resT,
       {rr("io_region", handleT, REG_R0), rr("address", pvoid, REG_R1), rr("size", u32, REG_R2), rr("perm", u32, REG_R3)});
@@ -471,8 +512,8 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x52, "svcUnmapTransferMemory", resT,
       {rr("tmem", handleT, REG_R0), rr("addr", pvoid, REG_R1), rr("size", u32, REG_R2)});
   add(0x53, "svcCreateInterruptEvent", outHandle, {rr("irq_num", u32, REG_R1), rr("flag", u32, REG_R2)});
-  add(0x54, "svcQueryPhysicalAddress", resT, {rr("virt_addr", u32, REG_R1)});
-  add(0x55, "svcQueryMemoryMapping", resT, {rr("phys_addr", u32, REG_R2), rr("size", u32, REG_R3)});
+  add(0x54, "svcQueryPhysicalAddress", outQueryPhys, {rr("virt_addr", u32, REG_R1)});
+  add(0x55, "svcQueryMemoryMapping", outQueryMap, {rp("phys_addr", u64, REG_R2, REG_R3), rr("size", u32, REG_R0)});
   add(0x56, "svcCreateDeviceAddressSpace", outHandle, {rr("dev_addr", u32, REG_R1), rr("dev_size", u32, REG_R2)});
   add(0x57, "svcAttachDeviceAddressSpace", resT, {rr("device", u32, REG_R0), rr("handle", handleT, REG_R1)});
   add(0x58, "svcDetachDeviceAddressSpace", resT, {rr("device", u32, REG_R0), rr("handle", handleT, REG_R1)});
@@ -483,7 +524,8 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
       {rr("handle", handleT, REG_R0), rr("proc", handleT, REG_R1), rr("map_addr", u32, REG_R2),
        rr("dev_size", u32, REG_R3), rr("dev_addr", u32, REG_R4), rr("option", u32, REG_R5)});
   add(0x5B, "svcMapDeviceAddressSpace", outU32,
-      {rr("handle", handleT, REG_R1), rr("proc", handleT, REG_R2), rr("map_addr", u32, REG_R3)});
+      {rr("handle", handleT, REG_R1), rr("proc", handleT, REG_R2), rr("map_addr", u32, REG_R3),
+       rr("dev_size", u32, REG_R0), rr("dev_addr", u32, REG_R4), rr("perm", u32, REG_R5)});
   add(0x5C, "svcUnmapDeviceAddressSpace", resT,
       {rr("handle", handleT, REG_R0), rr("proc", handleT, REG_R1), rr("map_addr", u32, REG_R2),
        rr("map_size", u32, REG_R3), rr("dev_addr", u32, REG_R4)});
@@ -503,9 +545,11 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x66, "svcGetThreadList", outI32,
       {rr("tids_out", pu64, REG_R1), rr("max_tids", u32, REG_R2), rr("debug", handleT, REG_R3)});
   add(0x67, "svcGetDebugThreadContext", resT,
-      {rr("ctx", pvoid, REG_R0), rr("debug", handleT, REG_R1), rp("thread_id", u64, REG_R2, REG_R3)});
+      {rr("ctx", pvoid, REG_R0), rr("debug", handleT, REG_R1), rp("thread_id", u64, REG_R2, REG_R3),
+       rr("flags", u32, REG_R4)});
   add(0x68, "svcSetDebugThreadContext", resT,
-      {rr("debug", handleT, REG_R0), rp("thread_id", u64, REG_R2, REG_R3), rr("ctx", pcvoid, REG_R1)});
+      {rr("debug", handleT, REG_R0), rp("thread_id", u64, REG_R2, REG_R3), rr("ctx", pcvoid, REG_R1),
+       rr("flags", u32, REG_R4)});
   add(0x69, "svcQueryDebugProcessMemory", outU32,
       {rr("meminfo", pvoid, REG_R0), rr("debug", handleT, REG_R2), rr("addr", u32, REG_R3)});
   add(0x6A, "svcReadDebugProcessMemory", resT,
@@ -513,7 +557,8 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x6B, "svcWriteDebugProcessMemory", resT,
       {rr("debug", handleT, REG_R0), rr("buffer", pcvoid, REG_R1), rr("addr", u32, REG_R2), rr("size", u32, REG_R3)});
   add(0x6C, "svcSetHardwareBreakPoint", resT, {rr("which", u32, REG_R0), rr("flags", u32, REG_R1), rr("value", u32, REG_R2)});
-  add(0x6D, "svcGetDebugThreadParam", outU64, {rr("debug", handleT, REG_R2), rr("param", u32, REG_R0)});
+  add(0x6D, "svcGetDebugThreadParam", outDebugParam,
+      {rr("debug", handleT, REG_R2), rp("thread_id", u64, REG_R3, REG_R4), rr("param", u32, REG_R0)});
   add(0x6F, "svcGetSystemInfo", outU64,
       {rr("id0", u32, REG_R1), rr("handle", handleT, REG_R2), rp("id1", u64, REG_R0, REG_R3)});
   add(0x70, "svcCreatePort", outHandlePair,
@@ -542,8 +587,9 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Call
   add(0x7D, "svcCreateResourceLimit", outHandle, {});
   add(0x7E, "svcSetResourceLimitLimitValue", resT,
       {rr("reslimit", handleT, REG_R0), rr("which", u32, REG_R1), rp("value", u64, REG_R2, REG_R3)});
-  add(0x7F, "svcCallSecureMonitor", resT,
-      {rr("r0", u32, REG_R0), rr("r1", u32, REG_R1), rr("r2", u32, REG_R2), rr("r3", u32, REG_R3)});
+  add(0x7F, "svcCallSecureMonitor", outSecmon,
+      {rr("r0", u32, REG_R0), rr("r1", u32, REG_R1), rr("r2", u32, REG_R2), rr("r3", u32, REG_R3),
+       rr("r4", u32, REG_R4), rr("r5", u32, REG_R5), rr("r6", u32, REG_R6), rr("r7", u32, REG_R7)});
   add(0x90, "svcMapInsecurePhysicalMemory", resT, {rr("address", pvoid, REG_R0), rr("size", u32, REG_R1)});
   add(0x91, "svcUnmapInsecurePhysicalMemory", resT, {rr("address", pvoid, REG_R0), rr("size", u32, REG_R1)});
 
@@ -562,9 +608,10 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
     nx64->RegisterDefaultCallingConvention(arm64Cc);
     nx64->RegisterCdeclCallingConvention(arm64Cc);
   }
+  nx64->RegisterCallingConvention(arm64Svc);
   nx64->SetSystemCallConvention(arm64Svc);
   Platform::Register("nx", nx64);
-  register_nx64_syscalls(arm64, nx64, arm64Svc);
+  register_nx64_syscalls(arm64, nx64);
 
   // Switch AArch32 (ARM + Thumb-2)
   auto arm32Cc = arm32->GetDefaultCallingConvention();
@@ -577,6 +624,7 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
     nx32->RegisterDefaultCallingConvention(arm32Cc);
     nx32->RegisterCdeclCallingConvention(arm32Cc);
   }
+  nx32->RegisterCallingConvention(arm32Svc);
   nx32->SetSystemCallConvention(arm32Svc);
   Platform::Register("nx", nx32);
 
@@ -585,14 +633,15 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
     nx32Thumb->RegisterDefaultCallingConvention(thumb32Cc);
     nx32Thumb->RegisterCdeclCallingConvention(thumb32Cc);
   }
+  nx32Thumb->RegisterCallingConvention(thumb32Svc);
   nx32Thumb->SetSystemCallConvention(thumb32Svc);
   Platform::Register("nx", nx32Thumb);
 
   nx32->AddRelatedPlatform(thumb32, nx32Thumb);
   nx32Thumb->AddRelatedPlatform(arm32, nx32);
 
-  register_nx32_syscalls(arm32, nx32, arm32Svc);
-  register_nx32_syscalls(thumb32, nx32Thumb, thumb32Svc);
+  register_nx32_syscalls(arm32, nx32);
+  register_nx32_syscalls(thumb32, nx32Thumb);
 }
 
 } // namespace armgame::platform

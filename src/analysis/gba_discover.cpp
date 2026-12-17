@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iomanip>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -13,6 +14,7 @@
 #include "analysis/metadata.hpp"
 #include "lowlevelilinstruction.h"
 #include "mediumlevelilinstruction.h"
+#include "util.hpp"
 
 namespace armgame::analysis {
 
@@ -20,14 +22,20 @@ using namespace BinaryNinja;
 
 namespace {
 
-constexpr uint64_t kGbaRomStart = 0x080000C0ULL;
-constexpr uint64_t kGbaRomMax = 0x0A000000ULL;
+constexpr uint64_t kGbaEwramStart = 0x02000000ULL;
+constexpr uint64_t kGbaEwramEnd = 0x02040000ULL;
 constexpr uint64_t kGbaIwramStart = 0x03000000ULL;
 constexpr uint64_t kGbaIwramEnd = 0x03008000ULL;
+constexpr uint64_t kGbaRomStart = 0x080000C0ULL;
+constexpr uint64_t kGbaRomMax = 0x0A000000ULL;
 constexpr uint64_t kGbaIrqVectorPhys = 0x03007FFCULL;
+
 constexpr uint64_t kGbaDma3Sad = 0x040000D4ULL;
 constexpr uint64_t kGbaDma3Dad = 0x040000D8ULL;
 constexpr uint64_t kGbaDma3CntL = 0x040000DCULL;
+constexpr uint64_t kGbaDma3CntH = 0x040000DEULL;
+
+constexpr uint64_t kMaxDiscoverRounds = 3;
 
 bool is_gba_irq_vector_addr(uint64_t addr, const std::set<uint64_t>& extra_vectors) {
   // GBA hardware mirrors 32 KB IWRAM across 0x03000000..0x03FFFFFF (e.g. 0x03007FFC & 0x03FFFFFC).
@@ -36,21 +44,26 @@ bool is_gba_irq_vector_addr(uint64_t addr, const std::set<uint64_t>& extra_vecto
 }
 
 bool is_iwram_addr(uint64_t addr) {
-  return addr >= kGbaIwramStart && addr < kGbaIwramEnd;
+  // Include 0x03000000..0x03007FFF and hardware mirror 0x03FF8000..0x03FFFFFF.
+  return (addr >= kGbaIwramStart && addr < kGbaIwramEnd) ||
+         (addr >= 0x03FF8000ULL && addr <= 0x03FFFFFFULL);
+}
+
+bool is_ewram_addr(uint64_t addr) {
+  return addr >= kGbaEwramStart && addr < kGbaEwramEnd;
 }
 
 bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) {
   uint8_t b[2];
   if (view->Read(b, addr, 2) != 2) return false;
-  out = static_cast<uint16_t>(b[0] | (static_cast<uint16_t>(b[1]) << 8));
+  out = rd_u16_le(b);
   return true;
 }
 
 bool read_u32(BinaryView* view, uint64_t addr, uint32_t& out) {
   uint8_t b[4];
   if (view->Read(b, addr, 4) != 4) return false;
-  out = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
-        (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+  out = rd_u32_le(b);
   return true;
 }
 
@@ -72,16 +85,27 @@ bool in_ranges(uint64_t addr, const std::vector<std::pair<uint64_t, uint64_t>>& 
   return false;
 }
 
-std::vector<std::pair<uint64_t, uint64_t>> get_rom_ranges(BinaryView* view) {
+std::vector<std::pair<uint64_t, uint64_t>> get_code_ranges(BinaryView* view) {
   if (auto ctx = load_loader_context(view); ctx && !ctx->code_ranges.empty()) {
     return ctx->code_ranges;
   }
   std::vector<std::pair<uint64_t, uint64_t>> ranges;
   for (const auto& seg : view->GetSegments()) {
     if (!seg || (seg->GetFlags() & SegmentExecutable) == 0) continue;
-    const uint64_t lo = std::max<uint64_t>(seg->GetStart(), kGbaRomStart);
-    const uint64_t hi = std::min<uint64_t>(seg->GetEnd(), kGbaRomMax);
-    if (lo < hi) ranges.emplace_back(lo, hi);
+    if (seg->GetStart() >= kGbaRomStart && seg->GetStart() < kGbaRomMax) {
+      const uint64_t lo = std::max<uint64_t>(seg->GetStart(), kGbaRomStart);
+      const uint64_t hi = std::min<uint64_t>(seg->GetEnd(), kGbaRomMax);
+      if (lo < hi) ranges.emplace_back(lo, hi);
+    } else if (seg->GetStart() >= 0x08000000ULL && seg->GetEnd() > kGbaRomStart) {
+      const uint64_t hi = std::min<uint64_t>(seg->GetEnd(), kGbaRomMax);
+      if (kGbaRomStart < hi) ranges.emplace_back(kGbaRomStart, hi);
+    } else if (seg->GetStart() >= kGbaEwramStart && seg->GetStart() < kGbaEwramEnd &&
+               seg->GetDataLength() > 0) {
+      // Multiboot ROMs execute directly out of EWRAM (0x02000000..0x0203FFFF).
+      const uint64_t lo = std::max<uint64_t>(seg->GetStart(), kGbaEwramStart + 0xC0ULL);
+      const uint64_t hi = std::min<uint64_t>(seg->GetStart() + seg->GetDataLength(), kGbaEwramEnd);
+      if (lo < hi) ranges.emplace_back(lo, hi);
+    }
   }
   return ranges;
 }
@@ -117,14 +141,12 @@ bool validate_gba_function_candidate(BinaryView* view, Architecture* arm_arch, A
                           ((w0 & 0xFFFFF000U) == 0xE24DD000U);
   }
 
-  // Decode up to 16 sequential instructions in the entry block; every instruction must decode cleanly.
   uint64_t pc = out_addr;
   size_t zero_run = 0;
   bool clean_leaf_ret = false;
   for (int step = 0; step < 16; ++step) {
-    uint8_t buf[4];
-    const size_t max_len = out_is_thumb ? 4U : 4U;
-    const size_t got = view->Read(buf, pc, max_len);
+    uint8_t buf[4]{};
+    const size_t got = view->Read(buf, pc, 4U);
     if (got < (out_is_thumb ? 2U : 4U)) return false;
 
     if (out_is_thumb && buf[0] == 0 && buf[1] == 0) {
@@ -146,9 +168,8 @@ bool validate_gba_function_candidate(BinaryView* view, Architecture* arm_arch, A
       if (bt == FunctionReturn) {
         clean_leaf_ret = true;
         ended = true;
-      } else if (bt == UnconditionalBranch || bt == TrueBranch || bt == FalseBranch) {
-        ended = true;
-      } else if (bt == IndirectBranch || bt == UnresolvedBranch) {
+      } else if (bt == UnconditionalBranch || bt == TrueBranch || bt == FalseBranch ||
+                 bt == IndirectBranch || bt == UnresolvedBranch) {
         ended = true;
       }
     }
@@ -159,8 +180,17 @@ bool validate_gba_function_candidate(BinaryView* view, Architecture* arm_arch, A
   return has_strict_prologue || clean_leaf_ret;
 }
 
-void add_iwram_tag(BinaryView* view, Function* fn, Architecture* arch, uint64_t addr,
-                   const std::string& text) {
+void clear_auto_copy_tags(Function* fn) {
+  if (!fn) return;
+  for (const auto& ref : fn->GetAutoAddressTagReferences()) {
+    if (ref.tag && ref.tag->GetType() && ref.tag->GetType()->GetName() == "IWRAM Copy") {
+      fn->RemoveAutoAddressTag(ref.arch, ref.addr, ref.tag);
+    }
+  }
+}
+
+void add_copy_tag(BinaryView* view, Function* fn, Architecture* arch, uint64_t addr,
+                  const std::string& text) {
   if (!view->GetTagType("IWRAM Copy")) {
     view->AddTagType(new TagType(view, "IWRAM Copy", "C"));
   }
@@ -209,13 +239,51 @@ void collect_llil_rom_refs(BinaryView* view, Function* fn,
   }
 }
 
+bool get_discover_state(BinaryView* view, uint64_t gen, uint64_t& out_round, bool& out_done) {
+  out_round = 0;
+  out_done = false;
+  auto md = view->QueryMetadata(kGbaDiscoveredKey);
+  if (!md) return false;
+  if (md->IsUnsignedInteger()) {
+    if (md->GetUnsignedInteger() == gen) {
+      out_round = kMaxDiscoverRounds;
+      out_done = true;
+      return true;
+    }
+    return false;
+  }
+  if (!md->IsKeyValueStore()) return false;
+  auto kv = md->GetKeyValueStore();
+  auto gIt = kv.find("generation");
+  if (gIt == kv.end() || !gIt->second || !gIt->second->IsUnsignedInteger() ||
+      gIt->second->GetUnsignedInteger() != gen) {
+    return false;
+  }
+  if (auto rIt = kv.find("round"); rIt != kv.end() && rIt->second && rIt->second->IsUnsignedInteger()) {
+    out_round = rIt->second->GetUnsignedInteger();
+  }
+  if (auto dIt = kv.find("done"); dIt != kv.end() && dIt->second && dIt->second->IsBoolean()) {
+    out_done = dIt->second->GetBoolean();
+  }
+  return true;
+}
+
+void store_discover_state(BinaryView* view, uint64_t gen, uint64_t round, bool done) {
+  std::map<std::string, Ref<Metadata>> kv;
+  kv["generation"] = new Metadata(gen);
+  kv["round"] = new Metadata(round);
+  kv["done"] = new Metadata(done);
+  view->StoreMetadata(kGbaDiscoveredKey, new Metadata(kv), MetadataStorePersistent);
+}
+
 void run_gba_discover(Ref<AnalysisContext> ctx) {
   auto view = ctx->GetBinaryView();
   if (!view || !is_gba_platform(view->GetDefaultPlatform())) return;
 
   const uint64_t gen = ensure_context_generation(view);
-  if (auto md = view->QueryMetadata(kGbaDiscoveredKey); md && md->IsUnsignedInteger() &&
-      md->GetUnsignedInteger() == gen) {
+  uint64_t round = 0;
+  bool done = false;
+  if (get_discover_state(view, gen, round, done) && (done || round >= kMaxDiscoverRounds)) {
     return;
   }
 
@@ -230,7 +298,7 @@ void run_gba_discover(Ref<AnalysisContext> ctx) {
     for (uint64_t v : lctx->irq_vectors) extra_irq_vectors.insert(v);
   }
 
-  const auto rom_ranges = get_rom_ranges(view);
+  const auto rom_ranges = get_code_ranges(view);
   std::set<uint64_t> referenced_rom_ptrs;
   size_t added_funcs = 0;
   constexpr size_t kMaxAddedFuncs = 4096;
@@ -266,14 +334,14 @@ void run_gba_discover(Ref<AnalysisContext> ctx) {
       const auto ins = mlil->GetInstruction(i);
       collect_const_rom_addrs_expr(ins, rom_ranges, referenced_rom_ptrs);
 
-      // Stage A: Hardware IRQ handler store (`*(0x03007FFC) = handler`).
+      // Stage A: Hardware IRQ handler store (`*(0x03007FFC / 0x03FFFFFC) = handler`).
       if (ins.operation == MLIL_STORE) {
         const auto dst_val = eval_const(ins.GetDestExpr<MLIL_STORE>());
         const auto src_val = eval_const(ins.GetSourceExpr<MLIL_STORE>());
         if (dst_val && src_val && is_gba_irq_vector_addr(*dst_val, extra_irq_vectors)) {
           const bool is_thumb = (*src_val & 1ULL) != 0ULL;
           const uint64_t handler = *src_val & ~1ULL;
-          if (in_ranges(handler, rom_ranges) || is_iwram_addr(handler)) {
+          if (in_ranges(handler, rom_ranges) || is_iwram_addr(handler) || is_ewram_addr(handler)) {
             register_candidate(handler, is_thumb, "gba_irq_handler");
           }
         }
@@ -281,7 +349,7 @@ void run_gba_discover(Ref<AnalysisContext> ctx) {
     }
   }
 
-  // Stage B: Validate direct referenced ROM function pointers AND contiguous pointer tables.
+  // Stage B: Validate direct referenced ROM/Multiboot function pointers AND contiguous pointer tables.
   std::set<uint64_t> scanned_tables;
   for (uint64_t ref_val : referenced_rom_ptrs) {
     if (added_funcs >= kMaxAddedFuncs) break;
@@ -308,23 +376,97 @@ void run_gba_discover(Ref<AnalysisContext> ctx) {
     }
   }
 
-  view->StoreMetadata(kGbaDiscoveredKey, new Metadata(gen), MetadataStorePersistent);
+  // Advance bounded fixpoint round: if new functions were discovered and round + 1 < kMaxDiscoverRounds,
+  // schedule another module update pass so all bounded rounds converge on initial open (not reopen).
+  const uint64_t next_round = round + 1;
+  const bool reached_fixpoint = (added_funcs == 0) || (next_round >= kMaxDiscoverRounds);
+  store_discover_state(view, gen, next_round, reached_fixpoint);
+  if (!reached_fixpoint) {
+    view->UpdateAnalysis();
+  }
 }
 
-// Stage C: Non-invasive ROM -> IWRAM copy tagging (runs post-update so tags are never wiped).
+// Stage C: Non-invasive ROM -> IWRAM/EWRAM copy tagging (runs post-update so tags are never wiped).
 void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
   auto view = ctx->GetBinaryView();
   if (!view || !is_gba_platform(view->GetDefaultPlatform())) return;
-  const auto rom_ranges = get_rom_ranges(view);
+  const uint64_t gen = ensure_context_generation(view);
+  const auto funcs = view->GetAnalysisFunctionList();
+  const uint64_t func_count = static_cast<uint64_t>(funcs.size());
+  bool cache_valid = false;
+  std::set<uint64_t> cached_tagged_addrs;
+  if (auto md = view->QueryMetadata(kGbaCopiesTaggedKey); md && md->IsKeyValueStore()) {
+    auto kv = md->GetKeyValueStore();
+    if (kv.count("generation") && kv["generation"] && kv["generation"]->IsUnsignedInteger() &&
+        kv["generation"]->GetUnsignedInteger() == gen && kv.count("func_count") && kv["func_count"] &&
+        kv["func_count"]->IsUnsignedInteger() && kv["func_count"]->GetUnsignedInteger() == func_count &&
+        func_count > 0 && kv.count("tagged_addrs") && kv["tagged_addrs"] && kv["tagged_addrs"]->IsArray()) {
+      cache_valid = true;
+      for (const auto& item : kv["tagged_addrs"]->GetArray()) {
+        if (item && item->IsUnsignedInteger()) cached_tagged_addrs.insert(item->GetUnsignedInteger());
+      }
+    }
+  }
+  const auto rom_ranges = get_code_ranges(view);
 
-  for (const auto& fn : view->GetAnalysisFunctionList()) {
+  auto dest_region_label = [](uint64_t dst) -> const char* {
+    if (is_iwram_addr(dst)) return "IWRAM";
+    if (is_ewram_addr(dst)) return "EWRAM";
+    return nullptr;
+  };
+  auto has_auto_copy_tag = [](Function* fn) -> bool {
+    for (const auto& ref : fn->GetAutoAddressTagReferences()) {
+      if (ref.tag && ref.tag->GetType() && ref.tag->GetType()->GetName() == "IWRAM Copy") return true;
+    }
+    return false;
+  };
+
+  std::set<uint64_t> tagged_addrs;
+  for (const auto& fn : funcs) {
     if (!fn) continue;
+    if (cache_valid) {
+      if (!cached_tagged_addrs.count(fn->GetStart()) || has_auto_copy_tag(fn)) continue;
+    }
+    clear_auto_copy_tags(fn);
     auto mlil = fn->GetMediumLevelIL();
     if (!mlil) continue;
     auto arch = fn->GetArchitecture();
+    const bool is_thumb = arch->GetName().find("thumb") != std::string::npos;
 
     std::optional<uint64_t> dma3_src;
     std::optional<uint64_t> dma3_dst;
+    std::optional<uint16_t> dma3_cnt_l;
+    bool fn_tagged = false;
+
+    auto emit_dma3_tag = [&](uint64_t at_addr, uint16_t cnt_l, uint16_t cnt_h) {
+      if (!dma3_src || !dma3_dst) return;
+      // Require DMA_ENABLE (bit 15 of DMA3CNT_H / bit 31 of 32-bit DMA3CNT).
+      if ((cnt_h & 0x8000U) == 0U) return;
+      // Skip SRC_FIXED fill mode (bits [8:7] of DMA3CNT_H == 2, i.e., bits [24:23] of DMA3CNT == 2).
+      if (((cnt_h >> 7) & 0x3U) == 2U) {
+        dma3_src.reset();
+        dma3_dst.reset();
+        dma3_cnt_l.reset();
+        return;
+      }
+      const char* region = dest_region_label(*dma3_dst);
+      if (!region) {
+        dma3_src.reset();
+        dma3_dst.reset();
+        dma3_cnt_l.reset();
+        return;
+      }
+      const uint32_t words = cnt_l ? static_cast<uint32_t>(cnt_l) : 0x10000U;
+      const uint32_t bytes = words * ((cnt_h & (1U << 10)) ? 4U : 2U);
+      std::ostringstream oss;
+      oss << "DMA3 ROM 0x" << std::hex << *dma3_src << " -> " << region << " 0x" << *dma3_dst
+          << std::dec << " (" << bytes << " bytes)";
+      add_copy_tag(view, fn, arch, at_addr, oss.str());
+      fn_tagged = true;
+      dma3_src.reset();
+      dma3_dst.reset();
+      dma3_cnt_l.reset();
+    };
 
     const size_t n = mlil->GetInstructionCount();
     for (size_t i = 0; i < n; ++i) {
@@ -332,57 +474,112 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
       if (ins.operation == MLIL_STORE) {
         const auto dst_val = eval_const(ins.GetDestExpr<MLIL_STORE>());
         const auto src_val = eval_const(ins.GetSourceExpr<MLIL_STORE>());
-        if (dst_val && src_val) {
-          if (*dst_val == kGbaDma3Sad && in_ranges(*src_val, rom_ranges)) {
-            dma3_src = *src_val;
-          } else if (*dst_val == kGbaDma3Dad && is_iwram_addr(*src_val)) {
-            dma3_dst = *src_val;
-          } else if (*dst_val == kGbaDma3CntL && dma3_src && dma3_dst) {
-            const uint32_t cnt = static_cast<uint32_t>(*src_val);
-            const uint32_t words = (cnt & 0xFFFFU) ? (cnt & 0xFFFFU) : 0x10000U;
-            const uint32_t bytes = words * ((cnt & (1U << 26)) ? 4U : 2U);
-            std::ostringstream oss;
-            oss << "DMA3 ROM 0x" << std::hex << *dma3_src << " -> IWRAM 0x" << *dma3_dst << std::dec
-                << " (" << bytes << " bytes)";
-            add_iwram_tag(view, fn, arch, ins.address, oss.str());
-            dma3_src.reset();
-            dma3_dst.reset();
+        if (dst_val) {
+          if (*dst_val == kGbaDma3Sad) {
+            if (src_val && in_ranges(*src_val, rom_ranges)) {
+              dma3_src = *src_val;
+            } else {
+              dma3_src.reset();
+            }
+          } else if (*dst_val == kGbaDma3Dad) {
+            if (src_val && dest_region_label(*src_val)) {
+              dma3_dst = *src_val;
+            } else {
+              dma3_dst.reset();
+            }
+          } else if (*dst_val == kGbaDma3CntL) {
+            const size_t sz = ins.size;
+            if (!src_val) {
+              dma3_cnt_l.reset();
+            } else if (sz == 2) {
+              dma3_cnt_l = static_cast<uint16_t>(*src_val & 0xFFFFU);
+            } else {
+              const uint32_t cnt = static_cast<uint32_t>(*src_val);
+              emit_dma3_tag(ins.address, static_cast<uint16_t>(cnt & 0xFFFFU),
+                            static_cast<uint16_t>(cnt >> 16));
+            }
+          } else if (*dst_val == kGbaDma3CntH) {
+            if (src_val && dma3_cnt_l) {
+              emit_dma3_tag(ins.address, *dma3_cnt_l, static_cast<uint16_t>(*src_val & 0xFFFFU));
+            } else {
+              dma3_cnt_l.reset();
+            }
           }
         }
-      } else if (ins.operation == MLIL_SYSCALL || ins.operation == MLIL_SYSCALL_UNTYPED) {
+      } else if (ins.operation == MLIL_SYSCALL || ins.operation == MLIL_SYSCALL_UNTYPED ||
+                 ins.operation == MLIL_CALL || ins.operation == MLIL_CALL_UNTYPED ||
+                 ins.operation == MLIL_TAILCALL || ins.operation == MLIL_TAILCALL_UNTYPED) {
         const auto params = ins.GetParameterExprs();
-        size_t base_idx = 0;
         uint32_t swi_num = 0;
-        if (params.size() >= 4) {
-          if (auto p0 = eval_const(params[0]); p0 && (*p0 == 0x0B || *p0 == 0x0C)) {
-            swi_num = static_cast<uint32_t>(*p0);
-            base_idx = 1;
+        size_t base_idx = 0;
+
+        if (ins.operation == MLIL_SYSCALL || ins.operation == MLIL_SYSCALL_UNTYPED) {
+          uint8_t raw[4]{};
+          if (is_thumb) {
+            if (view->Read(raw, ins.address, 2) == 2 && raw[1] == 0xDF) swi_num = raw[0];
+          } else {
+            if (view->Read(raw, ins.address, 4) == 4) {
+              const uint32_t w = rd_u32_le(raw);
+              if ((w & 0x0F000000U) == 0x0F000000U) {
+                const uint32_t imm24 = w & 0x00FFFFFFU;
+                swi_num = (imm24 > 0xFFU) ? ((imm24 >> 16) & 0xFFU) : imm24;
+              }
+            }
+          }
+          if (params.size() >= 4) {
+            if (auto p0 = eval_const(params[0]); p0 && (*p0 == 0x0B || *p0 == 0x0C)) {
+              if (swi_num == 0) swi_num = static_cast<uint32_t>(*p0);
+              if (*p0 == swi_num) base_idx = 1;
+            }
+          }
+        } else {
+          // Match wrapper calls (including disambiguated `BIOS_CpuSet_<addr>` and tailcalls).
+          const auto dest = ins.GetDestExpr();
+          if (dest.operation == MLIL_CONST_PTR || dest.operation == MLIL_CONST) {
+            if (auto sym = view->GetSymbolByAddress(static_cast<uint64_t>(dest.GetConstant()))) {
+              const std::string sname = sym->GetShortName();
+              if (sname.rfind("BIOS_CpuSet", 0) == 0 || sname == "CpuSet") swi_num = 0x0B;
+              else if (sname.rfind("BIOS_CpuFastSet", 0) == 0 || sname == "CpuFastSet") swi_num = 0x0C;
+            }
           }
         }
-        if (swi_num == 0 && params.size() >= 3) {
-          uint8_t raw[4];
-          if (view->Read(raw, ins.address, 4) >= 2) {
-            swi_num = (arch->GetName() == "thumb-v4t" && raw[1] == 0xDF) ? raw[0] : raw[2];
-          }
-        }
+
         if ((swi_num == 0x0B || swi_num == 0x0C) && params.size() >= base_idx + 3) {
           const auto src_val = eval_const(params[base_idx + 0]);
           const auto dst_val = eval_const(params[base_idx + 1]);
           const auto mode_val = eval_const(params[base_idx + 2]);
-          if (src_val && dst_val && mode_val && in_ranges(*src_val, rom_ranges) &&
-              is_iwram_addr(*dst_val)) {
+          if (src_val && dst_val && mode_val && in_ranges(*src_val, rom_ranges)) {
+            const char* region = dest_region_label(*dst_val);
             const uint32_t mode = static_cast<uint32_t>(*mode_val);
-            const uint32_t count = mode & 0x1FFFFFU;
-            const uint32_t elem_bytes = (swi_num == 0x0C || (mode & (1U << 26))) ? 4U : 2U;
-            const uint32_t total_bytes = count * elem_bytes;
-            std::ostringstream oss;
-            oss << "ROM 0x" << std::hex << *src_val << " -> IWRAM 0x" << *dst_val << std::dec
-                << " (" << total_bytes << " bytes)";
-            add_iwram_tag(view, fn, arch, ins.address, oss.str());
+            // Skip fixed-source fill mode (bit 24 == 1 in both CpuSet and CpuFastSet).
+            if (region && (mode & (1U << 24)) == 0U) {
+              const uint32_t count = mode & 0x1FFFFFU;
+              const uint32_t elem_bytes = (swi_num == 0x0C || (mode & (1U << 26))) ? 4U : 2U;
+              const uint32_t total_bytes = count * elem_bytes;
+              if (total_bytes > 0) {
+                std::ostringstream oss;
+                oss << "ROM 0x" << std::hex << *src_val << " -> " << region << " 0x" << *dst_val
+                    << std::dec << " (" << total_bytes << " bytes)";
+                add_copy_tag(view, fn, arch, ins.address, oss.str());
+                fn_tagged = true;
+              }
+            }
           }
         }
       }
     }
+    if (fn_tagged) tagged_addrs.insert(fn->GetStart());
+  }
+
+  if (!cache_valid) {
+    std::map<std::string, Ref<Metadata>> done_kv;
+    done_kv["generation"] = new Metadata(gen);
+    done_kv["func_count"] = new Metadata(func_count);
+    std::vector<Ref<Metadata>> tagged_arr;
+    tagged_arr.reserve(tagged_addrs.size());
+    for (uint64_t a : tagged_addrs) tagged_arr.push_back(new Metadata(a));
+    done_kv["tagged_addrs"] = new Metadata(tagged_arr);
+    view->StoreMetadata(kGbaCopiesTaggedKey, new Metadata(done_kv), MetadataStorePersistent);
   }
 }
 
@@ -393,10 +590,9 @@ bool register_gba_discover_activity(Workflow* moduleWorkflow) {
   static const char* kDiscoverConfig = R"({
     "name": "analysis.armgame.gbaDiscover",
     "title": "GBA IRQ & Pointer-Table Function Discovery",
-    "description": "Discovers the GBA hardware IRQ handler (0x03007FFC) and referenced ROM function pointer tables.",
+    "description": "Discovers the GBA hardware IRQ handler (0x03007FFC / 0x03FFFFFC) and referenced ROM/EWRAM function pointer tables.",
     "role": "action",
     "eligibility": {
-      "runOnce": true,
       "predicates": [
         {
           "type": "platform",
@@ -409,10 +605,16 @@ bool register_gba_discover_activity(Workflow* moduleWorkflow) {
       "downstream": ["core.module.update"]
     }
   })";
+  auto act1 = moduleWorkflow->RegisterActivity(kDiscoverConfig, run_gba_discover);
+  return act1 && moduleWorkflow->Insert("core.module.finishUpdate", "analysis.armgame.gbaDiscover");
+}
+
+bool register_gba_tag_copies_activity(Workflow* moduleWorkflow) {
+  if (!moduleWorkflow) return false;
   static const char* kTagConfig = R"({
     "name": "analysis.armgame.gbaTagCopies",
-    "title": "Tag GBA ROM-to-IWRAM Code Copies",
-    "description": "Adds non-invasive IWRAM Copy tags for BIOS CpuSet/CpuFastSet and DMA3 transfers from ROM to IWRAM.",
+    "title": "Tag GBA ROM-to-RAM Code Copies",
+    "description": "Adds non-invasive copy tags for BIOS CpuSet/CpuFastSet and DMA3 transfers from ROM to IWRAM/EWRAM.",
     "role": "action",
     "eligibility": {
       "predicates": [
@@ -424,11 +626,8 @@ bool register_gba_discover_activity(Workflow* moduleWorkflow) {
       ]
     }
   })";
-  auto act1 = moduleWorkflow->RegisterActivity(kDiscoverConfig, run_gba_discover);
   auto act2 = moduleWorkflow->RegisterActivity(kTagConfig, run_gba_tag_copies);
-  return act1 && act2 &&
-         moduleWorkflow->Insert("core.module.finishUpdate", "analysis.armgame.gbaDiscover") &&
-         moduleWorkflow->Insert("core.module.finishUpdate", "analysis.armgame.gbaTagCopies");
+  return act2 && moduleWorkflow->Insert("core.module.finishUpdate", "analysis.armgame.gbaTagCopies");
 }
 
 } // namespace armgame::analysis

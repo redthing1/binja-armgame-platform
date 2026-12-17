@@ -72,8 +72,8 @@ class EditInvalidationNotification : public BinaryDataNotification {
         for (const auto& ref : view->GetCodeReferences(h.address)) {
           if (ref.func) affected.insert(ref.func);
         }
-        if (auto hfn = view->GetAnalysisFunction(view->GetDefaultPlatform(), h.address)) {
-          affected.insert(hfn);
+        for (const auto& hfn : view->GetAnalysisFunctionsForAddress(h.address)) {
+          if (hfn) affected.insert(hfn);
         }
       }
     }

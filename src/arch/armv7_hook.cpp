@@ -69,6 +69,27 @@ std::vector<Confidence<Ref<Type>>> Armv7BugfixHook::GetIntrinsicOutputs(uint32_t
   return ArchitectureHook::GetIntrinsicOutputs(intrinsic);
 }
 
+bool Armv7BugfixHook::GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
+                                         InstructionInfo& result) {
+  if (!ArchitectureHook::GetInstructionInfo(data, addr, maxLen, result)) return false;
+  // Stock armv7 only emits SystemCall for `svc #0`; nx-aarch32 uses non-zero SVC immediates.
+  if (!m_isThumb && maxLen >= 4) {
+    const uint32_t w = read_u32le(data);
+    const uint32_t cond = w >> 28;
+    if (cond != 0xFU && (w & 0x0F000000U) == 0x0F000000U) {
+      bool has_sc = false;
+      bool has_false = false;
+      for (size_t i = 0; i < result.branchCount; ++i) {
+        if (result.branchType[i] == SystemCall) has_sc = true;
+        if (result.branchType[i] == FalseBranch) has_false = true;
+      }
+      if (!has_sc) result.AddBranch(SystemCall);
+      if (cond < 14U && !has_false) result.AddBranch(FalseBranch, addr + 4, m_base);
+    }
+  }
+  return true;
+}
+
 bool Armv7BugfixHook::GetInstructionText(const uint8_t* data, uint64_t addr, size_t& len,
                                          std::vector<InstructionTextToken>& result) {
   if (!m_isThumb && len >= 4) {

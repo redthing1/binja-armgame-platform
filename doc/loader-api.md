@@ -24,7 +24,7 @@ Store `armgame.context` as a key-value metadata dictionary on the view. Addresse
 | --- | --- |
 | `version` | Schema version (`1`). |
 | `console` | Optional console identifier (`gba`, `nds`, `ctr`, `nx`). |
-| `abi_float` | Optional float ABI hint (`hard`, `softfp`, `soft`). |
+| `abi_float` | Optional float ABI hint (`hard`, `softfp`, `soft`, `aapcs64`). |
 | `code_ranges` | `[start, end)` virtual address pairs bounding executable code. |
 | `irq_vectors` | Hardware interrupt handler pointer addresses (for example `0x03007FFC` on GBA). |
 | `known_helpers.switch_helpers` | Helper address → kind (`armcc_switch8`, `armcc_switch16`, `armcc_switch32`, `gcc_thumb1_uqi`, `gcc_thumb1_sqi`, `gcc_thumb1_uhi`, `gcc_thumb1_shi`, `gcc_thumb1_si`). |
@@ -40,7 +40,10 @@ Native analysis stores its own records under separate keys and never mutates `ar
 | --- | --- | --- |
 | `armgame.context_generation` | View | Unsigned 64-bit edit generation counter. |
 | `armgame.switch_helpers` | View | Structurally detected Thumb switch helpers stamped with generation. |
-| `armgame.svc_wrappers` | View | Recognized Horizon SVC wrapper addresses stamped with generation. |
+| `armgame.svc_wrappers` | View | Recognized Horizon SVC and GBA/NDS BIOS SWI wrapper addresses stamped with generation. |
 | `armgame.gba_discovered` | View | Generation marker for GBA IRQ and pointer-table discovery. |
+| `armgame.gba_copies_tagged` | View | Generation marker for GBA ROM-to-RAM copy tagging. |
+| `armgame.nds_discovered` | View | Generation marker for NDS IRQ, constructor, and pointer-table discovery. |
+| `armgame.ipc_annotated` | View | Generation marker for Horizon 3DS/Switch IPC call-site tagging. |
 
 Cached records from an older generation are ignored and recomputed automatically.

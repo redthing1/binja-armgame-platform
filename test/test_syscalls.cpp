@@ -21,6 +21,22 @@ TEST_CASE("all platforms register with related ARM/Thumb pairs and Clang target 
     auto p = Platform::GetByName(name);
     REQUIRE(p != nullptr);
     CHECK(p->GetSystemCallConvention() != nullptr);
+    auto libs = p->GetTypeLibrariesByName("SYSCALLS");
+    REQUIRE(!libs.empty() && libs[0] != nullptr);
+    CHECK_MSG(!libs[0]->GetNamedObjects().empty(), name << " SYSCALLS has no named objects");
+  }
+  // Verify BIOS structs referenced by GBA/NDS SYSCALLS are defined inside SYSCALLS itself (no dangling NTRs).
+  {
+    auto gbaLibs = Platform::GetByName("gba-arm")->GetTypeLibrariesByName("SYSCALLS");
+    REQUIRE(!gbaLibs.empty());
+    for (const char* ty : {"GbaBgAffineSrc", "GbaBgAffineDst", "GbaObjAffineSrc", "GbaObjAffineDst",
+                           "GbaBitUnPackParam", "GbaMultiBootParam", "BiosDivOut"}) {
+      CHECK_MSG(gbaLibs[0]->GetNamedType(QualifiedName(ty)) != nullptr, "missing " << ty << " in gba SYSCALLS");
+    }
+    auto ndsLibs = Platform::GetByName("nds-arm7")->GetTypeLibrariesByName("SYSCALLS");
+    REQUIRE(!ndsLibs.empty());
+    CHECK(ndsLibs[0]->GetNamedType(QualifiedName("NdsBitUnPackParam")) != nullptr);
+    CHECK(ndsLibs[0]->GetNamedType(QualifiedName("BiosDivOut")) != nullptr);
   }
 
   auto check_pair = [](const char* aName, const char* bName) {
@@ -113,6 +129,48 @@ TEST_CASE("NDS ARM9 and ARM7 resolve distinct BIOS SWI tables") {
   const std::string h7b = dump_hlil(v7->GetAnalysisFunction(nds7t, 0x02380004));
   CHECK_MSG(h7a.find("BIOS_CustomHalt") != std::string::npos, "h7a:\n" << h7a);
   CHECK_MSG(h7b.find("BIOS_GetSineTable") != std::string::npos, "h7b:\n" << h7b);
+
+  // Conditional ARM `swieq #0x00` (noreturn BIOS_SoftReset) MUST emit both SystemCall and
+  // ARM-mode FalseBranch on both custom arm-v4t and hooked stock armv7 without switching to Thumb!
+  auto arm4 = Architecture::GetByName("arm-v4t");
+  auto armv7 = Architecture::GetByName("armv7");
+  REQUIRE(arm4 && armv7);
+  for (uint32_t id : arm4->GetAllIntrinsics()) {
+    CHECK_MSG(!arm4->GetIntrinsicName(id).empty(), "custom arm-v4t must not expose empty-named intrinsics");
+  }
+  uint8_t swieq0[4] = {0x00, 0x00, 0x00, 0x0F}; // swieq #0x00
+  for (auto* a : {arm4.GetPtr(), armv7.GetPtr()}) {
+    InstructionInfo ii;
+    REQUIRE(a->GetInstructionInfo(swieq0, 0x08000000ULL, 4, ii));
+    bool has_sc = false, has_false_arm = false;
+    for (size_t i = 0; i < ii.branchCount; ++i) {
+      if (ii.branchType[i] == SystemCall) has_sc = true;
+      if (ii.branchType[i] == FalseBranch && ii.branchTarget[i] == 0x08000004ULL &&
+          ii.branchArch[i] == a->GetObject()) {
+        has_false_arm = true;
+      }
+    }
+    CHECK_MSG(has_sc && has_false_arm,
+              "conditional swieq #0 must emit SystemCall + ARM-mode FalseBranch on " << a->GetName());
+  }
+  // End-to-end ARM function with conditional noreturn `swieq #0x00` keeps fallthrough block in ARM mode!
+  auto gbaArm = Platform::GetByName("gba-arm");
+  REQUIRE(gbaArm != nullptr);
+  std::vector<uint8_t> ccode;
+  // cmp r0, #0 (E3500000); swieq #0x00 (0F000000); mov r0, #1 (E3A00001); bx lr (E12FFF1E)
+  put32(ccode, 0, {0xE3500000U, 0x0F000000U, 0xE3A00001U, 0xE12FFF1EU});
+  auto cv = make_view(gbaArm, 0x08000000ULL, ccode);
+  cv->AddFunctionForAnalysis(gbaArm, 0x08000000ULL);
+  cv->UpdateAnalysisAndWait();
+  auto cfn = cv->GetAnalysisFunction(gbaArm, 0x08000000ULL);
+  REQUIRE(cfn != nullptr);
+  for (const auto& bb : cfn->GetBasicBlocks()) {
+    CHECK_MSG(bb->GetArchitecture()->GetName() == "arm-v4t",
+              "fallthrough after conditional swieq must stay arm-v4t, got " << bb->GetArchitecture()->GetName());
+  }
+  const std::string ch = dump_hlil(cfn);
+  CHECK_MSG(ch.find("BIOS_SoftReset") != std::string::npos && ch.find("return 1") != std::string::npos,
+            "expected BIOS_SoftReset + fallthrough return 1 in HLIL, got:\n" << ch);
 }
 
 TEST_CASE("3DS CTR SVCs resolve multi-reg outputs and avoid CtrResult type duplication") {

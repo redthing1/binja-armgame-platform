@@ -28,6 +28,8 @@ class Armv7BugfixHook : public BinaryNinja::ArchitectureHook {
   std::vector<BinaryNinja::Confidence<BinaryNinja::Ref<BinaryNinja::Type>>> GetIntrinsicOutputs(
       uint32_t intrinsic) override;
 
+  bool GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
+                          BinaryNinja::InstructionInfo& result) override;
   bool GetInstructionText(const uint8_t* data, uint64_t addr, size_t& len,
                           std::vector<BinaryNinja::InstructionTextToken>& result) override;
   bool GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,

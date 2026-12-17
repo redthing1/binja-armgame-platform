@@ -53,7 +53,11 @@ Ref<Type> add_out_struct(Ref<TypeLibrary> tl, const char* name,
   return Type::NamedType(QualifiedName(name), st);
 }
 
-void register_ctr_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<CallingConvention> svcCc) {
+Ref<Type> const_ptr(size_t width, Ref<Type> pointee) {
+  return Type::PointerType(width, TypeBuilder(std::move(pointee)).SetConst(true).Finalize());
+}
+
+void register_ctr_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "SYSCALLS");
   tl->AddPlatform(plat);
 
@@ -66,21 +70,21 @@ void register_ctr_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Calli
   auto u64 = Type::IntegerType(8, false);
   auto i64 = Type::IntegerType(8, true);
   auto pvoid = Type::PointerType(4, v);
-  auto pcvoid = Type::PointerType(4, Type::VoidType(), true);
-  auto pcchar = Type::PointerType(4, Type::IntegerType(1, true), true);
+  auto pcvoid = const_ptr(4, v);
+  auto pcchar = const_ptr(4, Type::IntegerType(1, true));
   auto pu8 = Type::PointerType(4, u8);
-  auto pcu8 = Type::PointerType(4, u8, true);
+  auto pcu8 = const_ptr(4, u8);
   auto pu32 = Type::PointerType(4, u32);
-  auto pcu32 = Type::PointerType(4, u32, true);
+  auto pcu32 = const_ptr(4, u32);
   auto pi64 = Type::PointerType(4, i64);
-  auto pci64 = Type::PointerType(4, i64, true);
+  auto pci64 = const_ptr(4, i64);
 
   // Single source of truth for CtrResult & CtrHandle inside SYSCALLS (never duplicated in BinaryViewInit).
   tl->AddNamedType(QualifiedName("CtrResult"), u32);
   auto resT = Type::NamedType(QualifiedName("CtrResult"), u32);
   tl->AddNamedType(QualifiedName("CtrHandle"), u32);
   auto handleT = Type::NamedType(QualifiedName("CtrHandle"), u32);
-  auto pchandle = Type::PointerType(4, handleT, true);
+  auto pchandle = const_ptr(4, handleT);
 
   auto outHandle = add_out_struct(tl, "CtrSvcHandleOut", {{"res", resT, 0}, {"handle", handleT, 4}}, 8);
   auto outHandlePair = add_out_struct(
@@ -104,7 +108,7 @@ void register_ctr_syscalls(Ref<Architecture> arch, Ref<Platform> plat, Ref<Calli
   auto add = [&](uint32_t id, const char* name, Ref<Type> ret,
                  std::initializer_list<FunctionParameter> params, bool noreturn = false) {
     std::vector<FunctionParameter> pvec(params);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), svcCc, pvec);
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, pvec);
     tb.SetSystemCall(true, id);
     if (noreturn) tb.SetFunctionCanReturn(false);
     tl->AddNamedObject(QualifiedName(name), tb.Finalize());
@@ -328,6 +332,7 @@ void register_ctr_platforms(Ref<Architecture> arm6, Ref<Architecture> thumb6) {
   ctrArm->RegisterDefaultCallingConvention(armVfp);
   ctrArm->RegisterCdeclCallingConvention(armVfp);
   ctrArm->RegisterCallingConvention(armEabi);
+  ctrArm->RegisterCallingConvention(armSvc);
   ctrArm->SetSystemCallConvention(armSvc);
   Platform::Register("ctr", ctrArm);
 
@@ -335,14 +340,15 @@ void register_ctr_platforms(Ref<Architecture> arm6, Ref<Architecture> thumb6) {
   ctrThumb->RegisterDefaultCallingConvention(thumbVfp);
   ctrThumb->RegisterCdeclCallingConvention(thumbVfp);
   ctrThumb->RegisterCallingConvention(thumbEabi);
+  ctrThumb->RegisterCallingConvention(thumbSvc);
   ctrThumb->SetSystemCallConvention(thumbSvc);
   Platform::Register("ctr", ctrThumb);
 
   ctrArm->AddRelatedPlatform(thumb6, ctrThumb);
   ctrThumb->AddRelatedPlatform(arm6, ctrArm);
 
-  register_ctr_syscalls(arm6, ctrArm, armSvc);
-  register_ctr_syscalls(thumb6, ctrThumb, thumbSvc);
+  register_ctr_syscalls(arm6, ctrArm);
+  register_ctr_syscalls(thumb6, ctrThumb);
 }
 
 } // namespace armgame::platform

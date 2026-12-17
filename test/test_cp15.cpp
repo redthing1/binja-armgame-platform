@@ -55,6 +55,8 @@ TEST_CASE("ARMv5TE CP15 cache, TCM, SCTLR, and PU intrinsics lift cleanly") {
       0xee110f10U, // mrc p15, 0, r0, c1, c0, 0  (__cp15_read_sctlr)
       0xee010f10U, // mcr p15, 0, r0, c1, c0, 0  (__cp15_write_sctlr)
       0xee090f11U, // mcr p15, 0, r0, c9, c1, 0  (__cp15_set_dtcm)
+      0xee190f10U, // mrc p15, 0, r0, c9, c0, 0  (__cp15_get_dcache_lockdown)
+      0xee090f30U, // mcr p15, 0, r0, c9, c0, 1  (__cp15_set_icache_lockdown)
       0xee060f13U, // mcr p15, 0, r0, c6, c3, 0  (__cp15_set_pu_region(3, r0))
       0xe12fff1eU, // bx lr
   });
@@ -63,6 +65,8 @@ TEST_CASE("ARMv5TE CP15 cache, TCM, SCTLR, and PU intrinsics lift cleanly") {
   CHECK_MSG(llil.find("__cp15_read_sctlr") != std::string::npos, llil);
   CHECK_MSG(llil.find("__cp15_write_sctlr") != std::string::npos, llil);
   CHECK_MSG(llil.find("__cp15_set_dtcm") != std::string::npos, llil);
+  CHECK_MSG(llil.find("__cp15_get_dcache_lockdown") != std::string::npos, llil);
+  CHECK_MSG(llil.find("__cp15_set_icache_lockdown") != std::string::npos, llil);
   CHECK_MSG(llil.find("__cp15_set_pu_region") != std::string::npos, llil);
 }
 

@@ -15,23 +15,27 @@ inline const char* nx_module_name(uint32_t mod) {
     case 4: return "HTCS";
     case 5: return "NCM";
     case 6: return "DD";
-    case 7: return "LR";
-    case 8: return "Loader";
-    case 9: return "CMIF";
-    case 10: return "HIPC";
-    case 11: return "TMA";
+    case 7: return "Osdbg";
+    case 8: return "LR";
+    case 9: return "Loader";
+    case 10: return "SF";
+    case 11: return "SF_HIPC";
+    case 12: return "TMA";
+    case 13: return "DMNT";
+    case 14: return "GDS";
     case 15: return "PM";
     case 16: return "NS";
     case 17: return "BSDSockets";
     case 18: return "HTC";
     case 19: return "TSC";
-    case 20: return "NCMContent";
+    case 20: return "KVDB";
     case 21: return "SM";
     case 22: return "RO";
     case 23: return "GC";
     case 24: return "SDMMC";
     case 25: return "OVLN";
     case 26: return "SPL";
+    case 35: return "TIPC";
     case 100: return "ETHC";
     case 101: return "I2C";
     case 102: return "GPIO";
@@ -162,6 +166,7 @@ inline const char* nx_hipc_type_name(uint32_t type) {
     case 5: return "Control";
     case 6: return "RequestWithContext";
     case 7: return "ControlWithContext";
+    case 15: return "TipcClose";
     default: return nullptr;
   }
 }

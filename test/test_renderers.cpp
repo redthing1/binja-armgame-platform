@@ -42,16 +42,22 @@ TEST_CASE("3DS CTR ConstantRenderers format CtrIpcHeader and CtrResult without l
   //   ldr r0, [pc, #0] ; bx lr ; .word 0xD8A04401
   put32(code, 0x60, {0xE59F0000, 0xE12FFF1E, 0xD8A04401});
 
+  // fn3 @ +0x80: bitfield mask on CtrResult (`res & 0x07E00000`) MUST NOT render mask as CTR_RESULT!
+  //   svc #0x32 ; and r0, r0, #0x07E00000 (0xE200067E = ror(0x7E, 12) = 0x07E00000) ; bx lr
+  put32(code, 0x80, {0xEF000032, 0xE200067E, 0xE12FFF1E});
+
   auto view = make_view(ctr, base, code);
   view->AddFunctionForAnalysis(ctr, base + 0x00);
   view->AddFunctionForAnalysis(ctr, base + 0x40);
   view->AddFunctionForAnalysis(ctr, base + 0x60);
+  view->AddFunctionForAnalysis(ctr, base + 0x80);
   view->UpdateAnalysisAndWait();
 
   // Explicitly type fn1 as `CtrResult fn1(void)` and fn2 as `uint32_t fn2(void)`.
   auto f1 = view->GetAnalysisFunction(ctr, base + 0x40);
   auto f2 = view->GetAnalysisFunction(ctr, base + 0x60);
-  REQUIRE(f1 && f2);
+  auto f3 = view->GetAnalysisFunction(ctr, base + 0x80);
+  REQUIRE(f1 && f2 && f3);
   auto resT = Type::NamedType(view, QualifiedName("CtrResult"));
   REQUIRE(resT != nullptr);
   f1->SetUserType(Type::FunctionType(resT, ctr->GetDefaultCallingConvention(), {}));
@@ -61,12 +67,14 @@ TEST_CASE("3DS CTR ConstantRenderers format CtrIpcHeader and CtrResult without l
   const std::string h0 = dump_hlil(view->GetAnalysisFunction(ctr, base + 0x00));
   const std::string h1 = dump_hlil(f1);
   const std::string h2 = dump_hlil(f2);
+  const std::string h3 = dump_hlil(f3);
 
   CHECK_MSG(h0.find("CTR_IPC_CMD(0x0001, 1, 2)") != std::string::npos, "h0:\n" << h0);
   CHECK_MSG(h0.find("CTR_RESULT(Permanent, InvalidState, FS, 1)") != std::string::npos, "h0:\n" << h0);
   CHECK_MSG(h1.find("CTR_RESULT_OK") != std::string::npos, "h1:\n" << h1);
   CHECK_MSG(h2.find("CTR_RESULT") == std::string::npos && h2.find("CTR_IPC_CMD") == std::string::npos,
             "plain uint32 leaked into CTR renderer! h2:\n" << h2);
+  CHECK_MSG(h3.find("CTR_RESULT") == std::string::npos, "bitmask rendered as CTR_RESULT! h3:\n" << h3);
 }
 
 TEST_CASE("Switch NX ConstantRenderers format NxResult and NxHipcHeader without leaking into plain uint32") {

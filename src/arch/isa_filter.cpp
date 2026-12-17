@@ -57,11 +57,14 @@ bool is_valid_vfpv2_encoding(uint32_t w) {
     const uint32_t opc1 = (w >> 21) & 7U;
     if (!is_double) {
       if (opc1 == 0U) return true; // VMOV sN <-> rT
-      if (opc1 == 7U) return true; // VMRS / VMSR (FPSCR, FPSID, FPEXC, MVFR0, MVFR1)
+      if (opc1 == 7U) {
+        const uint32_t sreg = (w >> 16) & 0xFU;
+        return sreg == 0U || sreg == 1U || sreg == 6U || sreg == 7U || sreg == 8U || sreg == 9U || sreg == 10U;
+      }
       return false;
     } else {
       // VMOV dN[0/1] <-> rT (FMDLR/FMRDL opc1=0, FMDHR/FMRDH opc1=2; N=bit7 must be 0 for d0..d15)
-      if ((opc1 == 0U || opc1 == 2U) && ((w >> 7) & 1U) == 0U) return true;
+      if ((opc1 == 0U || opc1 == 2U) && ((w >> 7) & 1U) == 0U && ((w >> 5) & 3U) == 0U && (w & 0xFU) == 0U) return true;
       return false;
     }
   }
@@ -74,10 +77,15 @@ bool is_valid_vfpv2_encoding(uint32_t w) {
     const uint32_t W = (w >> 21) & 1U;
     const uint32_t imm8 = w & 0xFFU;
 
-    // 64-bit VMOV (two ARM regs <-> sM,sM+1 or dM): P=0, U=0, D=1, W=0
+    // 64-bit VMOV (two ARM regs <-> sM,sM+1 or dM): P=0, U=0, D=1, W=0, bits[7:6]==0, bit4==1
     if (P == 0U && U == 0U && D == 1U && W == 0U) {
-      if (((w >> 6) & 3U) != 0U) return false;
-      if (is_double && ((w >> 5) & 1U)) return false; // d0..d15 only
+      if (((w >> 6) & 3U) != 0U || ((w >> 4) & 1U) != 1U) return false;
+      if (is_double) {
+        if ((w >> 5) & 1U) return false; // d0..d15 only
+      } else {
+        const uint32_t sm = ((w & 0xFU) << 1) | ((w >> 5) & 1U);
+        if (sm + 1U >= 32U) return false;
+      }
       return true;
     }
     // VLDR / VSTR: P=1, W=0
@@ -188,7 +196,7 @@ bool is_valid_arm32_encoding(IsaProfile profile, uint32_t w) {
         if (op == 3U) return profile != IsaProfile::Armv4T;         // CLZ (ARMv5T+)
         return false;
       }
-      if (op2 == 2U) return profile != IsaProfile::Armv4T;          // BXJ (ARMv5TEJ+)
+      if (op2 == 2U) return profile == IsaProfile::Armv6KVfpv2;     // BXJ (ARMv5TEJ/ARMv6K; ARM946E-S lacks Jazelle)
       if (op2 == 3U) return profile != IsaProfile::Armv4T;          // BLX reg (ARMv5T+)
       if (op2 == 5U) return profile != IsaProfile::Armv4T;          // QADD/QSUB/QDADD/QDSUB (ARMv5TE+)
       if (op2 == 7U) {

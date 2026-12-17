@@ -14,6 +14,21 @@ namespace {
 
 bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, size_t& count,
                         std::set<std::string>& seen) {
+  std::string key;
+  if (type && type->GetClass() == NamedTypeReferenceClass) {
+    if (auto ntr = type->GetNamedTypeReference()) {
+      key = ntr->GetTypeId().empty() ? ntr->GetName().GetString() : ntr->GetTypeId();
+      if (!key.empty() && !seen.insert(key).second) return false;
+    }
+  }
+  struct SeenGuard {
+    std::set<std::string>& s;
+    std::string k;
+    ~SeenGuard() {
+      if (!k.empty()) s.erase(k);
+    }
+  } guard{seen, key};
+
   type = resolve_type(view, type);
   if (!type) return false;
 
@@ -35,18 +50,38 @@ bool collect_hfa_leaves(BinaryView* view, Ref<Type> type, size_t& elem_size, siz
 
   if (type->GetClass() == StructureTypeClass) {
     auto s = type->GetStructure();
-    if (!s || s->GetStructureType() != StructStructureType) return false;
+    if (!s) return false;
     const auto members = s->GetMembers();
     if (members.empty()) return false;
-    uint64_t expected_off = 0;
-    for (const auto& m : members) {
-      if (m.offset != expected_off) return false; // padding or bitfield gap disqualifies HFA
-      auto mt = m.type.GetValue();
-      if (!mt || mt->GetWidth() == 0) return false;
-      if (!collect_hfa_leaves(view, mt, elem_size, count, seen)) return false;
-      expected_off += mt->GetWidth();
+    if (s->GetStructureType() == StructStructureType) {
+      uint64_t expected_off = 0;
+      for (const auto& m : members) {
+        if (m.offset != expected_off) return false; // padding or bitfield gap disqualifies HFA
+        auto mt = m.type.GetValue();
+        if (!mt || mt->GetWidth() == 0) return false;
+        if (!collect_hfa_leaves(view, mt, elem_size, count, seen)) return false;
+        expected_off += mt->GetWidth();
+      }
+      return expected_off == type->GetWidth();
     }
-    return expected_off == type->GetWidth();
+    if (s->GetStructureType() == UnionStructureType) {
+      // ARM AAPCS §4.3.5.1: A union is an HFA if all members are HFAs with the same base type
+      // and the union size equals max_member_count * elem_size (<= 4 elements total).
+      size_t max_member_leaves = 0;
+      for (const auto& m : members) {
+        if (m.offset != 0) return false;
+        auto mt = m.type.GetValue();
+        if (!mt || mt->GetWidth() == 0) return false;
+        size_t m_count = 0;
+        if (!collect_hfa_leaves(view, mt, elem_size, m_count, seen)) return false;
+        if (m_count > max_member_leaves) max_member_leaves = m_count;
+      }
+      if (max_member_leaves == 0 || elem_size == 0) return false;
+      if (max_member_leaves * elem_size != type->GetWidth()) return false;
+      count += max_member_leaves;
+      return count <= 4;
+    }
+    return false;
   }
 
   return false;
@@ -93,8 +128,9 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
   // Rule C.3: if alignment == 8, round NCRN up to next even register.
   if (align >= 8 && (ncrn & 1U)) ++ncrn;
 
-  // Rule C.4: fits completely in core registers r0..r3 (when NSAA == 0).
-  if (nsaa == 0 && ncrn + words <= 4U) {
+  // Rule C.4: fits completely in remaining core registers r0..r3 (regardless of prior VFP stack spills;
+  // core register exhaustion is tracked by ncrn == 4).
+  if (ncrn + words <= 4U) {
     bool all_permitted = true;
     if (permitted_regs.has_value()) {
       for (uint32_t j = 0; j < words; ++j) {
