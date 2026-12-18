@@ -2,17 +2,15 @@
 
 #include <cstring>
 #include <map>
-#include <queue>
+#include <memory>
 #include <set>
-#include <span>
-#include <unordered_map>
 #include <vector>
 
 #include "analysis/metadata.hpp"
 #include "analysis/switch_helpers.hpp"
 #include "analysis/veneers.hpp"
 #include "arch/isa_filter.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "il.h"
 #include "lowlevelilinstruction.h"
 #include "spec.h"
@@ -22,6 +20,31 @@
 namespace armgame {
 
 namespace {
+
+// Thread-local scope active ONLY during stock DefaultAnalyzeBasicBlocks on this worker thread.
+// `helper_map` is lazily fetched on the first Thumb-1 CallDestination so pure-ARM and leaf Thumb
+// functions pay zero cache/metadata overhead.
+struct Thumb1SwitchBlockScope {
+  BinaryNinja::BinaryView* view = nullptr;
+  Thumb1Architecture* thumb_arch = nullptr;
+  uint64_t func_start = 0;
+  std::shared_ptr<const analysis::SwitchHelperMap> helper_map;
+  std::map<uint64_t, std::set<BinaryNinja::ArchAndAddr>>* direct_refs = nullptr;
+  Thumb1SwitchBlockScope* prev = nullptr;
+};
+
+thread_local Thumb1SwitchBlockScope* g_switch_block_scope = nullptr;
+
+// RAII pause prevents re-entrancy when `resolve_veneer` or `parse_switch_table` inspects instructions.
+struct PauseSwitchBlockScope {
+  Thumb1SwitchBlockScope* saved;
+  PauseSwitchBlockScope() : saved(g_switch_block_scope) { g_switch_block_scope = nullptr; }
+  ~PauseSwitchBlockScope() { g_switch_block_scope = saved; }
+  PauseSwitchBlockScope(const PauseSwitchBlockScope&) = delete;
+  PauseSwitchBlockScope& operator=(const PauseSwitchBlockScope&) = delete;
+  PauseSwitchBlockScope(PauseSwitchBlockScope&&) = delete;
+  PauseSwitchBlockScope& operator=(PauseSwitchBlockScope&&) = delete;
+};
 
 inline uint32_t thumb_arch_mask(IsaProfile profile) {
   switch (profile) {
@@ -122,6 +145,7 @@ std::vector<Confidence<Ref<Type>>> Thumb1Architecture::GetIntrinsicOutputs(uint3
 
 std::vector<uint32_t> Thumb1Architecture::GetFullWidthRegisters() { return m_arm->GetFullWidthRegisters(); }
 std::vector<uint32_t> Thumb1Architecture::GetAllRegisters() { return m_arm->GetAllRegisters(); }
+std::vector<uint32_t> Thumb1Architecture::GetSystemRegisters() { return m_arm->GetSystemRegisters(); }
 BNRegisterInfo Thumb1Architecture::GetRegisterInfo(uint32_t reg) { return m_arm->GetRegisterInfo(reg); }
 
 bool Thumb1Architecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
@@ -154,6 +178,46 @@ bool Thumb1Architecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, 
   // ARMv4T: only BX switches mode; POP {..., pc} stays in Thumb mode.
   if (!has_v5_interworking_loads(m_profile) && (hw0 & 0xFF87U) != 0x4700U) {
     result.archTransitionByTargetAddr = false;
+  }
+
+  // During stock DefaultAnalyzeBasicBlocks, convert validated Thumb-1 switch-helper calls into
+  // UnresolvedBranch so stock discovery stops before the inline jump table and expands case edges
+  // natively from indirectBranches without duplicating DefaultAnalyzeBasicBlocks.
+  if (g_switch_block_scope && g_switch_block_scope->thumb_arch == this) {
+    Thumb1SwitchBlockScope& scope = *g_switch_block_scope;
+    for (size_t i = 0; i < result.branchCount; ++i) {
+      if (result.branchType[i] != CallDestination) continue;
+      if (!scope.helper_map) {
+        scope.helper_map = analysis::get_switch_helper_map(scope.view);
+      }
+      if (!scope.helper_map || scope.helper_map->empty()) break;
+
+      PauseSwitchBlockScope pause;
+      const uint64_t orig_target = result.branchTarget[i] & ~1ULL;
+      uint64_t call_target = orig_target;
+      const bool target_is_thumb = result.branchArch[i] ? (result.branchArch[i] == GetObject()) : true;
+      auto hit = scope.helper_map->find(call_target);
+      if (hit == scope.helper_map->end()) {
+        if (auto resolved = analysis::resolve_veneer(scope.view, call_target, target_is_thumb,
+                                                     m_profile == IsaProfile::Armv4T, false)) {
+          hit = scope.helper_map->find(resolved->target & ~1ULL);
+          if (hit != scope.helper_map->end()) call_target = hit->first;
+        }
+      }
+      if (hit != scope.helper_map->end()) {
+        if (analysis::parse_switch_table(scope.view, this, hit->second, scope.func_start, addr)) {
+          if (scope.direct_refs) {
+            (*scope.direct_refs)[call_target].emplace(this, addr);
+            if (orig_target != call_target) {
+              (*scope.direct_refs)[orig_target].emplace(this, addr);
+            }
+          }
+          result.branchType[i] = UnresolvedBranch;
+          result.branchTarget[i] = 0;
+          result.branchArch[i] = nullptr;
+        }
+      }
+    }
   }
 
   return true;
@@ -207,266 +271,38 @@ bool Thumb1Architecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t 
   return true;
 }
 
-void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisContext& context) {
+void analyze_basic_blocks_with_thumb1_switches(Function* function, BasicBlockAnalysisContext& context,
+                                               Thumb1Architecture* thumb_arch) {
   auto view = function ? function->GetView() : nullptr;
-  if (!view) {
-    DefaultAnalyzeBasicBlocks(function, context);
+  if (!view || !thumb_arch) {
+    Architecture::DefaultAnalyzeBasicBlocks(function, context);
     return;
   }
 
-  const auto helpers_vec = analysis::load_switch_helpers(view);
-  if (helpers_vec.empty()) {
-    DefaultAnalyzeBasicBlocks(function, context);
-    return;
-  }
-
-  std::unordered_map<uint64_t, analysis::SwitchHelperInfo> helper_map;
-  helper_map.reserve(helpers_vec.size());
-  for (const auto& h : helpers_vec) helper_map[h.address & ~1ULL] = h;
-
-  const auto func_platform = function->GetPlatform();
-  const auto func_start = function->GetStart();
-  const auto indirect_branches = context.GetIndirectBranches();
-  const auto& indirect_no_ret = context.GetIndirectNoReturnCalls();
-  auto& direct_refs = context.GetDirectCodeReferences();
-  auto& direct_no_ret = context.GetDirectNoReturnCalls();
-  auto instr_data = context.GetLifterInstructionData();
-  const bool translate_tail_calls = context.GetTranslateTailCalls();
-  const uint64_t max_size = context.GetMaxFunctionSize();
-  uint64_t total_size = 0;
-
-  const bool has_segments = !view->GetSegments().empty();
-  auto is_valid_exec = [&](uint64_t target) {
-    if (!view->IsValidOffset(target)) return false;
-    return !has_segments || view->IsOffsetExecutable(target);
+  struct ScopeGuard {
+    Thumb1SwitchBlockScope scope;
+    ScopeGuard(BinaryView* v, Thumb1Architecture* arch, uint64_t start,
+               std::map<uint64_t, std::set<ArchAndAddr>>* refs) {
+      scope.view = v;
+      scope.thumb_arch = arch;
+      scope.func_start = start;
+      scope.direct_refs = refs;
+      scope.prev = g_switch_block_scope;
+      g_switch_block_scope = &scope;
+    }
+    ~ScopeGuard() { g_switch_block_scope = scope.prev; }
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ScopeGuard(ScopeGuard&&) = delete;
+    ScopeGuard& operator=(ScopeGuard&&) = delete;
   };
 
-  std::queue<ArchAndAddr> work;
-  std::set<ArchAndAddr> seen;
-  std::map<ArchAndAddr, Ref<BasicBlock>> instr_blocks;
+  ScopeGuard guard(view, thumb_arch, function->GetStart(), &context.GetDirectCodeReferences());
+  Architecture::DefaultAnalyzeBasicBlocks(function, context);
+}
 
-  ArchAndAddr entry(this, func_start);
-  work.push(entry);
-  seen.insert(entry);
-
-  while (!work.empty()) {
-    if (view->AnalysisIsAborted()) return;
-    ArchAndAddr loc = work.front();
-    work.pop();
-
-    Ref<BasicBlock> block = context.CreateBasicBlock(loc.arch, loc.address);
-    bool ended = false;
-
-    while (!ended) {
-      if (view->AnalysisIsAborted()) return;
-
-      if (auto it = instr_blocks.find(loc); it != instr_blocks.end()) {
-        Ref<BasicBlock> target_block = it->second;
-        if (target_block->GetStart() == loc.address) {
-          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch,
-                                        block->GetStart() != loc.address);
-        } else {
-          Ref<BasicBlock> split = context.CreateBasicBlock(loc.arch, loc.address);
-          if (instr_data) {
-            std::span<const uint8_t> tail = instr_data->Get(target_block, loc.address);
-            std::vector<uint8_t> copy(tail.begin(), tail.end());
-            instr_data->Append(split, copy);
-          }
-          split->SetFallThroughToFunction(target_block->IsFallThroughToFunction());
-          split->SetUndeterminedOutgoingEdges(target_block->HasUndeterminedOutgoingEdges());
-          split->SetCanExit(target_block->CanExit());
-          split->SetEnd(target_block->GetEnd());
-
-          target_block->SetFallThroughToFunction(false);
-          target_block->SetUndeterminedOutgoingEdges(false);
-          target_block->SetCanExit(true);
-          target_block->SetEnd(loc.address);
-
-          for (uint64_t a = loc.address; a < split->GetEnd(); a += 2) {
-            auto k = instr_blocks.find(ArchAndAddr(loc.arch, a));
-            if (k != instr_blocks.end() && k->second == target_block) k->second = split;
-          }
-          for (const auto& edge : target_block->GetPendingOutgoingEdges()) {
-            split->AddPendingOutgoingEdge(edge.type, edge.target, edge.arch, edge.fallThrough);
-          }
-          target_block->ClearPendingOutgoingEdges();
-          target_block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch, true);
-          seen.insert(loc);
-          context.AddFunctionBasicBlock(split);
-          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, loc.arch,
-                                        block->GetStart() != loc.address);
-        }
-        break;
-      }
-
-      uint8_t opcode[4];
-      const size_t avail = view->Read(opcode, loc.address, loc.arch->GetMaxInstructionLength());
-      if (avail < 2) {
-        block->SetHasInvalidInstructions(true);
-        break;
-      }
-
-      InstructionInfo info;
-      if (!loc.arch->GetInstructionInfo(opcode, loc.address, avail, info) || info.length == 0 ||
-          info.length > avail) {
-        block->SetHasInvalidInstructions(true);
-        break;
-      }
-
-      instr_blocks[loc] = block;
-      bool ends_block = false;
-
-      for (size_t i = 0; i < info.branchCount; ++i) {
-        const auto bt = info.branchType[i];
-        if (bt == CallDestination) {
-          if (loc.arch->GetObject() == GetObject()) {
-            uint64_t call_target = info.branchTarget[i] & ~1ULL;
-            auto hit = helper_map.find(call_target);
-            if (hit == helper_map.end()) {
-              const bool target_is_thumb =
-                  info.branchArch[i] ? (info.branchArch[i] == GetObject()) : true;
-              if (auto resolved = analysis::resolve_veneer(view, info.branchTarget[i] & ~1ULL, target_is_thumb,
-                                                           m_profile == IsaProfile::Armv4T, false)) {
-                hit = helper_map.find(resolved->target & ~1ULL);
-                if (hit != helper_map.end()) call_target = hit->first;
-              }
-            }
-            if (hit != helper_map.end()) {
-              if (auto tbl = analysis::parse_switch_table(view, this, hit->second, func_start, loc.address)) {
-                analysis::define_switch_table_datavar(view, *tbl);
-                direct_refs[call_target].emplace(loc);
-                std::set<uint64_t> unique_targets(tbl->case_targets.begin(), tbl->case_targets.end());
-                if (tbl->default_target) unique_targets.insert(*tbl->default_target);
-                for (uint64_t t : unique_targets) {
-                  direct_refs[t].emplace(loc);
-                  ArchAndAddr dst(this, t);
-                  block->AddPendingOutgoingEdge(IndirectBranch, t, this);
-                  if (seen.insert(dst).second) work.push(dst);
-                }
-                ends_block = true;
-                continue;
-              }
-            }
-          }
-
-          if (is_valid_exec(info.branchTarget[i])) {
-            Ref<Architecture> dst_arch =
-                info.branchArch[i] ? Ref<Architecture>(new CoreArchitecture(info.branchArch[i])) : loc.arch;
-            Ref<Platform> dst_plat = func_platform;
-            if (dst_arch->GetObject() != func_platform->GetArchitecture()->GetObject()) {
-              if (auto rel = func_platform->GetRelatedPlatform(dst_arch)) dst_plat = rel;
-            }
-            if (auto callee = view->AddFunctionForAnalysis(dst_plat, info.branchTarget[i], true)) {
-              context.AddTempOutgoingReference(callee);
-              direct_refs[info.branchTarget[i]].emplace(loc);
-              if (!callee->CanReturn()) {
-                direct_no_ret.insert(loc);
-                ends_block = true;
-                block->SetCanExit(false);
-              }
-            }
-          }
-        } else if (bt == UnconditionalBranch || bt == TrueBranch || bt == FalseBranch) {
-          ends_block = true;
-          if (is_valid_exec(info.branchTarget[i])) {
-            Ref<Architecture> dst_arch =
-                info.branchArch[i] ? Ref<Architecture>(new CoreArchitecture(info.branchArch[i])) : loc.arch;
-            Ref<Platform> dst_plat = func_platform;
-            if (dst_arch->GetObject() != func_platform->GetArchitecture()->GetObject()) {
-              if (auto rel = func_platform->GetRelatedPlatform(dst_arch)) dst_plat = rel;
-            }
-            direct_refs[info.branchTarget[i]].emplace(loc);
-            auto other = function->GetCalleeForAnalysis(dst_plat, info.branchTarget[i], true);
-            if (translate_tail_calls && other && other->GetStart() != func_start && bt == UnconditionalBranch) {
-              context.AddTempOutgoingReference(other);
-              if (!other->CanReturn()) {
-                direct_no_ret.insert(loc);
-                block->SetCanExit(false);
-              }
-            } else {
-              ArchAndAddr dst(dst_arch, info.branchTarget[i]);
-              block->AddPendingOutgoingEdge(bt, dst.address, dst.arch);
-              if (seen.insert(dst).second) work.push(dst);
-            }
-          }
-        } else if (bt == SystemCall) {
-          uint32_t sc_id = 0xFFFFFFFFU;
-          if (info.length == 2 && opcode[1] == 0xDFU) {
-            sc_id = opcode[0];
-          } else if (info.length == 4) {
-            const uint32_t w = rd_u32_le(opcode);
-            if ((w >> 28) != 0xFU && (w & 0x0F000000U) == 0x0F000000U) {
-              sc_id = w & 0x00FFFFFFU;
-              if ((sc_id & 0xFFFFU) == 0U && sc_id != 0U) sc_id >>= 16;
-            }
-          }
-          if (sc_id != 0xFFFFFFFFU) {
-            Ref<Platform> sc_plat = func_platform;
-            if (loc.arch->GetObject() != func_platform->GetArchitecture()->GetObject()) {
-              if (auto rel = func_platform->GetRelatedPlatform(loc.arch)) sc_plat = rel;
-            }
-            if (auto sc_type = sc_plat ? sc_plat->GetSystemCallType(sc_id) : nullptr) {
-              if (!sc_type->CanReturn()) {
-                ends_block = true;
-                if (info.branchCount == 1) {
-                  direct_no_ret.insert(loc);
-                  block->SetCanExit(false);
-                }
-              }
-            }
-          }
-        } else if (bt == FunctionReturn) {
-          ends_block = true;
-        } else if (bt == IndirectBranch || bt == UnresolvedBranch || bt == ExceptionBranch) {
-          ends_block = true;
-          if (bt == IndirectBranch || bt == UnresolvedBranch) {
-            Ref<LowLevelILFunction> tmp_il = new LowLevelILFunction(loc.arch, nullptr);
-            size_t tmp_len = info.length;
-            loc.arch->GetInstructionLowLevelIL(opcode, loc.address, tmp_len, *tmp_il);
-            for (size_t idx = 0; idx < tmp_il->GetInstructionCount(); ++idx) {
-              if ((*tmp_il)[idx].operation == LLIL_CALL) {
-                ends_block = false;
-                break;
-              }
-            }
-          }
-          if (auto ib = indirect_branches.find(loc); ib != indirect_branches.end()) {
-            for (const auto& target_aa : ib->second) {
-              direct_refs[target_aa.address].emplace(loc);
-              block->AddPendingOutgoingEdge(IndirectBranch, target_aa.address, target_aa.arch);
-              if (seen.insert(target_aa).second) work.push(target_aa);
-            }
-          } else if (bt == ExceptionBranch) {
-            block->SetCanExit(false);
-          } else if (ends_block) {
-            block->SetUndeterminedOutgoingEdges(true);
-          }
-        }
-      }
-
-      if (indirect_no_ret.count(loc)) {
-        ends_block = true;
-        block->SetCanExit(false);
-      }
-
-      loc.address += info.length;
-      if (instr_data) instr_data->Append(block, std::span<const uint8_t>(opcode, info.length));
-      total_size += info.length;
-
-      if (ends_block) break;
-      if (max_size && total_size > max_size) {
-        context.SetMaxSizeReached(true);
-        break;
-      }
-    }
-
-    if (block->GetStart() < loc.address) {
-      block->SetEnd(loc.address);
-      context.AddFunctionBasicBlock(block);
-    }
-  }
-
-  context.Finalize();
+void Thumb1Architecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisContext& context) {
+  analyze_basic_blocks_with_thumb1_switches(function, context, this);
 }
 
 bool Thumb1Architecture::CanAssemble() { return m_stockThumb->CanAssemble(); }

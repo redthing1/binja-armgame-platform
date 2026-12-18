@@ -1175,4 +1175,39 @@ TEST_CASE("Switch .eh_frame_hdr search table, .eh_frame DWARF64/indirect fallbac
             "DWARF64 .eh_frame indirect FDE returned wrong address: 0x" << std::hex << eh_fns[0]);
 }
 
+TEST_CASE("Switch NXEXE v2 rejects overflowing base_addr near UINT64_MAX") {
+  // Build minimal valid NXEXE v2 container (0x28 header + 1x 0x60 module entry + strtab + 0x100 payload)
+  // with module base_addr near UINT64_MAX so base_addr + size / mod_end + 0x1000 overflows uint64_t.
+  std::vector<uint8_t> buf(0x28 + 0x60 + 0x10 + 0x100, 0);
+  std::memcpy(buf.data(), "NXEXE\0\0\0", 8);
+  wr_u32_le(buf.data() + 0x08, 2);    // version 2
+  wr_u32_le(buf.data() + 0x0C, 0);    // flags (64-bit)
+  wr_u32_le(buf.data() + 0x10, 1);    // num_mods = 1
+  wr_u32_le(buf.data() + 0x14, 0);    // num_syms = 0
+  wr_u32_le(buf.data() + 0x18, 0x88); // strtab_off
+  wr_u32_le(buf.data() + 0x1C, 0x10); // strtab_size
+  wr_u64_le(buf.data() + 0x20, 0);    // hdr.base_addr
+
+  // strtab @ 0x88: "main\0"
+  std::memcpy(buf.data() + 0x88, "main", 5);
+
+  // Module entry @ 0x28
+  uint8_t* mp = buf.data() + 0x28;
+  wr_u32_le(mp + 0x00, 1);                     // NxModuleKind::Nso
+  wr_u32_le(mp + 0x04, 0);                     // name_off = 0 ("main")
+  wr_u64_le(mp + 0x08, UINT64_MAX - 0x800ULL); // overflowing base_addr!
+  wr_u32_le(mp + 0x10, 0x98);                  // payload_off
+  wr_u32_le(mp + 0x14, 0x100);                 // payload_size
+  wr_u32_le(mp + 0x18, 0);                     // text_off
+  wr_u32_le(mp + 0x1C, 0x100);                 // text_size
+
+  auto vt = BinaryViewType::GetByName("Switch NXEXE");
+  REQUIRE(vt != nullptr);
+  Ref<BinaryView> raw = new BinaryData(new FileMetadata(), buf.data(), buf.size());
+  REQUIRE(vt->IsTypeValidForData(raw));
+  auto bv = vt->Create(raw);
+  // BinaryViewType::Create runs Init() internally and returns nullptr when Init() fails!
+  CHECK_MSG(!bv, "expected Switch NXEXE Create/Init to reject overflowing base_addr near UINT64_MAX");
+}
+
 } // namespace

@@ -10,7 +10,7 @@
 
 #include "abi/aapcs_common.hpp"
 #include "analysis/metadata.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "lowlevelilinstruction.h"
 #include "util.hpp"
 
@@ -38,7 +38,7 @@ struct MatchedSvc {
 };
 
 Ref<Type> const_ptr(size_t width, Ref<Type> pointee) {
-  return Type::PointerType(width, TypeBuilder(std::move(pointee)).SetConst(true).Finalize());
+  return Type::PointerType(width, TypeBuilder(pointee).SetConst(true).Finalize());
 }
 
 inline bool read_u16(BinaryView* view, uint64_t addr, uint16_t& out) { return read_view_u16(view, addr, out); }
@@ -81,8 +81,8 @@ bool is_return_reg(Architecture* arch, uint32_t reg, bool nx64) {
 
 bool is_benign_hint_intrinsic(Architecture* arch, uint32_t intrin_id) {
   const std::string name = arch->GetIntrinsicName(intrin_id);
-  return name == "__bti" || name == "bti" || name == "hint" || name == "__paciasp" || name == "__autiasp" ||
-         name == "paciasp" || name == "autiasp" || name == "xpaci";
+  return name == "SystemHintOp_BTI" || name == "__hint" || name == "__pacia" || name == "__pacib" ||
+         name == "__autia" || name == "__autib" || name == "__xpaci";
 }
 
 // Inspects a small linear leaf function for a thin GBA/NDS BIOS SWI or Horizon CTR/NX SVC wrapper.
@@ -161,8 +161,8 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
     const auto instr = llil->GetInstruction(i);
     if (instr.operation == LLIL_CALL || instr.operation == LLIL_TAILCALL) return std::nullopt;
     if (instr.operation == LLIL_INTRINSIC) {
-      Architecture* ia = arch_for_function_address(fn, instr.address);
-      if (!is_benign_hint_intrinsic(ia ? ia : arch.GetPtr(), instr.GetIntrinsic())) {
+      Ref<Architecture> ia = arch_for_function_address(fn, instr.address);
+      if (!is_benign_hint_intrinsic(ia ? ia : arch, instr.GetIntrinsic())) {
         return std::nullopt;
       }
     }
@@ -212,8 +212,8 @@ std::optional<MatchedSvc> match_thin_svc_wrapper(BinaryView* view, Function* fn)
   }
   if (svc_count != 1) return std::nullopt;
 
-  Architecture* svc_arch = arch_for_function_address(fn, svc_addr);
-  const bool thumb = (svc_arch ? svc_arch : arch.GetPtr())->GetName().rfind("thumb", 0) == 0;
+  Ref<Architecture> svc_arch = arch_for_function_address(fn, svc_addr);
+  const bool thumb = (svc_arch ? svc_arch : arch)->GetName().rfind("thumb", 0) == 0;
   uint32_t imm = 0;
   if (nx64) {
     uint32_t w = 0;
@@ -366,7 +366,11 @@ Ref<Type> build_wrapper_type(BinaryView* view, Platform* plat, uint32_t raw_imm,
   const auto svc_params = svc_type->GetParameters();
   const bool can_return = svc_type->CanReturn().GetValue();
 
-  auto finalize = [&](Ref<Type> ret, const std::vector<FunctionParameter>& params) {
+  auto finalize = [&](Ref<Type> ret, const std::vector<FunctionParameter>& params) -> Ref<Type> {
+    if (!ret) return nullptr;
+    for (const auto& p : params) {
+      if (!p.type.GetValue()) return nullptr;
+    }
     TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), cc, params);
     if (!can_return) tb.SetFunctionCanReturn(false);
     return tb.Finalize();
@@ -556,15 +560,21 @@ bool should_auto_name(BinaryView* view, uint64_t addr) {
 }
 
 void run_svc_wrappers(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto view = ctx->GetBinaryView();
-  if (!view || !is_armgame_platform(view->GetDefaultPlatform())) return;
+  if (!view) return;
+  auto default_plat = view->GetDefaultPlatform();
+  if (!is_armgame_platform(default_plat)) return;
 
   const uint64_t gen = ensure_context_generation(view);
   const auto funcs = view->GetAnalysisFunctionList();
   const uint64_t func_count = static_cast<uint64_t>(funcs.size());
+  const uint64_t func_hash = hash_function_starts(funcs);
 
   std::set<uint64_t> already_done;
   uint64_t prev_scanned = 0;
+  uint64_t prev_hash = 0;
+  bool has_prev_hash = false;
   if (auto md = view->QueryMetadata(kSvcWrappersKey); md && md->IsKeyValueStore()) {
     auto kv = md->GetKeyValueStore();
     if (kv.count("generation") && kv["generation"] && kv["generation"]->IsUnsignedInteger() &&
@@ -573,12 +583,17 @@ void run_svc_wrappers(Ref<AnalysisContext> ctx) {
           kv["scanned_func_count"]->IsUnsignedInteger()) {
         prev_scanned = kv["scanned_func_count"]->GetUnsignedInteger();
       }
+      if (kv.count("scanned_func_hash") && kv["scanned_func_hash"] &&
+          kv["scanned_func_hash"]->IsUnsignedInteger()) {
+        prev_hash = kv["scanned_func_hash"]->GetUnsignedInteger();
+        has_prev_hash = true;
+      }
       if (kv.count("addresses") && kv["addresses"] && kv["addresses"]->IsArray()) {
         for (const auto& item : kv["addresses"]->GetArray()) {
           if (item && item->IsUnsignedInteger()) already_done.insert(item->GetUnsignedInteger());
         }
       }
-      if (prev_scanned == func_count && func_count > 0) return;
+      if (prev_scanned == func_count && has_prev_hash && prev_hash == func_hash && func_count > 0) return;
     }
   }
 
@@ -620,7 +635,7 @@ void run_svc_wrappers(Ref<AnalysisContext> ctx) {
     changed_metadata = true;
   }
 
-  if (changed_metadata || prev_scanned != func_count) {
+  if (changed_metadata || prev_scanned != func_count || !has_prev_hash || prev_hash != func_hash) {
     std::vector<Ref<Metadata>> arr;
     arr.reserve(applied.size());
     for (uint64_t a : applied) arr.push_back(new Metadata(a));
@@ -628,6 +643,7 @@ void run_svc_wrappers(Ref<AnalysisContext> ctx) {
     root["version"] = new Metadata(static_cast<uint64_t>(1));
     root["generation"] = new Metadata(gen);
     root["scanned_func_count"] = new Metadata(func_count);
+    root["scanned_func_hash"] = new Metadata(func_hash);
     root["addresses"] = new Metadata(arr);
     view->StoreMetadata(kSvcWrappersKey, new Metadata(root), MetadataStorePersistent);
   }

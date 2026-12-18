@@ -201,14 +201,14 @@ void register_gba_platforms(Ref<Architecture> arm4, Ref<Architecture> thumb4) {
   auto armSwi = arm4->GetCallingConventionByName("gba-swi");
   auto thumbSwi = thumb4->GetCallingConventionByName("gba-swi");
 
-  auto* gbaArm = new GbaPlatform(arm4, "gba-arm");
+  Ref<Platform> gbaArm = new GbaPlatform(arm4, "gba-arm");
   gbaArm->RegisterDefaultCallingConvention(armCc);
   gbaArm->RegisterCdeclCallingConvention(armCc);
   gbaArm->RegisterCallingConvention(armSwi);
   gbaArm->SetSystemCallConvention(armSwi);
   Platform::Register("gba", gbaArm);
 
-  auto* gbaThumb = new GbaPlatform(thumb4, "gba-thumb");
+  Ref<Platform> gbaThumb = new GbaPlatform(thumb4, "gba-thumb");
   gbaThumb->RegisterDefaultCallingConvention(thumbCc);
   gbaThumb->RegisterCdeclCallingConvention(thumbCc);
   gbaThumb->RegisterCallingConvention(thumbSwi);

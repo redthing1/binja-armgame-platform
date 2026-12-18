@@ -1,9 +1,10 @@
 #include "abi/aapcs_common.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
 
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "util.hpp"
 
 namespace armgame::abi {
@@ -160,16 +161,20 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
                                            const std::optional<std::set<uint32_t>>& permitted_regs, bool indirect) {
   const size_t width = type ? std::max<size_t>(1, type->GetWidth()) : 4;
   const size_t align = std::clamp<size_t>(type ? type->GetAlignment() : 4, 4, 8);
-  const uint32_t words = static_cast<uint32_t>((width + 3) / 4);
+  const uint64_t width_u64 = static_cast<uint64_t>(width);
+  const uint64_t words = (width_u64 > std::numeric_limits<uint64_t>::max() - 3ULL)
+                             ? (std::numeric_limits<uint64_t>::max() / 4ULL)
+                             : ((width_u64 + 3ULL) / 4ULL);
 
   // Rule C.3: if alignment == 8, round NCRN up to next even register.
   if (align >= 8 && (ncrn & 1U)) ++ncrn;
 
   // Rule C.4: fits completely in remaining core registers r0..r3.
-  if (ncrn + words <= 4U) {
+  if (ncrn <= 4U && words <= static_cast<uint64_t>(4U - ncrn)) {
+    const uint32_t words32 = static_cast<uint32_t>(words);
     bool all_permitted = true;
     if (permitted_regs.has_value()) {
-      for (uint32_t j = 0; j < words; ++j) {
+      for (uint32_t j = 0; j < words32; ++j) {
         if (!permitted_regs->contains(REG_R0 + ncrn + j)) {
           all_permitted = false;
           break;
@@ -177,25 +182,26 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
       }
     }
     if (all_permitted) {
-      if (words == 1U) {
+      if (words32 == 1U) {
         const uint32_t reg = REG_R0 + ncrn;
         ncrn += 1U;
         return ValueLocation({ValueLocationComponent(Variable::Register(reg))}, indirect, std::nullopt);
       }
       std::vector<ValueLocationComponent> comps;
-      comps.reserve(words);
-      for (uint32_t j = 0; j < words; ++j) {
+      comps.reserve(words32);
+      for (uint32_t j = 0; j < words32; ++j) {
         const size_t off = j * 4U;
         const size_t chunk = std::min<size_t>(4U, width - off);
         comps.emplace_back(Variable::Register(REG_R0 + ncrn + j), static_cast<int64_t>(off), chunk);
       }
-      ncrn += words;
+      ncrn += words32;
       return ValueLocation(comps, indirect, std::nullopt);
     }
   }
 
   // Rule C.5: composite larger than remaining core regs with NSAA == 0 splits across r[ncrn..3] + stack.
-  if (!indirect && nsaa == 0 && ncrn < 4U && type && type->GetClass() == StructureTypeClass && words > (4U - ncrn)) {
+  if (!indirect && nsaa == 0 && ncrn < 4U && type && type->GetClass() == StructureTypeClass &&
+      words > static_cast<uint64_t>(4U - ncrn)) {
     bool all_permitted = true;
     const uint32_t reg_words = 4U - ncrn;
     if (permitted_regs.has_value()) {
@@ -216,7 +222,9 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
       const size_t tail_bytes = width - reg_bytes;
       comps.emplace_back(Variable::StackOffset(0), static_cast<int64_t>(reg_bytes), tail_bytes);
       ncrn = 4U;
-      nsaa = static_cast<int64_t>((words - reg_words) * 4U);
+      const uint64_t tail_words = std::min<uint64_t>(
+          words - reg_words, static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 4));
+      nsaa = static_cast<int64_t>(tail_words * 4ULL);
       return ValueLocation(comps);
     }
   }
@@ -225,7 +233,9 @@ ValueLocation allocate_aapcs_core_or_stack(Ref<Type> type, uint32_t& ncrn, int64
   ncrn = 4U;
   nsaa = align_up_i64(nsaa, static_cast<int64_t>(align));
   ValueLocation loc({ValueLocationComponent(Variable::StackOffset(nsaa))}, indirect, std::nullopt);
-  nsaa += static_cast<int64_t>(words * 4U);
+  const uint64_t max_add_words =
+      static_cast<uint64_t>(std::max<int64_t>(0, std::numeric_limits<int64_t>::max() - nsaa)) / 4ULL;
+  nsaa += static_cast<int64_t>(std::min<uint64_t>(words, max_add_words) * 4ULL);
   return loc;
 }
 

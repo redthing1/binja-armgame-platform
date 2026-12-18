@@ -1,4 +1,6 @@
+#include "analysis/metadata.hpp"
 #include "data/ctr_services.hpp"
+#include "loader/common.hpp"
 #include "test_harness.hpp"
 #include "test_helpers.hpp"
 
@@ -431,6 +433,64 @@ TEST_CASE("Switch NX64 local PLT veneers resolve directly and annotate 64-bit pa
   CHECK(std::string(lookup_ctr_ipc_command("ptm:sysm", 0x0818)) == "ConfigureNew3DSCPU");
   CHECK(std::string(lookup_ctr_ipc_command("dsp::DSP", 0x001F)) == "GetHeadphoneStatus");
   CHECK(std::string(lookup_ctr_ipc_command("frd:u", 0x0032)) == "SetClientSdkVersion");
+}
+
+TEST_CASE("SVC wrapper matching with intrinsics and null-platform demangling hold Ref<T> safely") {
+  auto ctr = Platform::GetByName("ctr-arm11");
+  auto nx64 = Platform::GetByName("nx-aarch64");
+  REQUIRE(ctr && nx64);
+  const uint64_t base = 0x00100000;
+  std::vector<uint8_t> code(0x80, 0);
+
+  // +0x00: leaf function with ARMv6K `yield` intrinsic (0xE320F001) + `svc #0x23; bx lr`.
+  // +0x20: leaf function with CP15 TLS intrinsic (`mrc p15,0,r1,c13,c0,3`) + `svc #0x32; bx lr`.
+  // Neither saves `lr`, so match_thin_svc_wrapper reaches arch_for_function_address() -> GetIntrinsicName().
+  put32(code, 0x00, {0xE320F001U, 0xEF000023U, 0xE12FFF1EU});
+  put32(code, 0x20, {0xEE1D1F70U, 0xEF000032U, 0xE12FFF1EU});
+  // +0x40: simple leaf target for define_maybe_demangled(..., target_plat=nullptr).
+  put32(code, 0x40, {0xE12FFF1EU});
+
+  auto view = make_view(ctr, base, code);
+  view->AddFunctionForAnalysis(ctr, base + 0x00);
+  view->AddFunctionForAnalysis(ctr, base + 0x20);
+  auto dem = armgame::loader::define_maybe_demangled(view, FunctionSymbol, "_ZN3foo3barEv", base + 0x40, nullptr, true);
+  view->UpdateAnalysisAndWait();
+
+  // Both non-benign-intrinsic leaf functions must execute cleanly and NOT be misnamed as thin SVC wrappers.
+  auto f0 = view->GetAnalysisFunction(ctr, base + 0x00);
+  auto f1 = view->GetAnalysisFunction(ctr, base + 0x20);
+  REQUIRE(f0 && f1);
+  CHECK_MSG(f0->GetSymbol()->GetShortName().rfind("svcCloseHandle", 0) != 0,
+            "yield + svc must not be named svcCloseHandle: " << f0->GetSymbol()->GetShortName());
+  CHECK_MSG(f1->GetSymbol()->GetShortName().rfind("svcSendSyncRequest", 0) != 0,
+            "leaf intrinsic + svc must not be named svcSendSyncRequest: " << f1->GetSymbol()->GetShortName());
+
+  // Returned Ref<Architecture> from arch_for_function_address remains alive for virtual calls.
+  Ref<Architecture> resolved = armgame::analysis::arch_for_function_address(f1, base + 0x20);
+  REQUIRE(resolved != nullptr);
+  CHECK(resolved->GetName() == "arm-v6k-vfpv2");
+  CHECK(!resolved->GetAllIntrinsics().empty());
+
+  // define_maybe_demangled with target_plat == nullptr demangles and defines function safely.
+  REQUIRE(dem.symbol != nullptr);
+  CHECK_MSG(dem.symbol->GetShortName() == "foo::bar", "dem=" << dem.symbol->GetShortName());
+  CHECK(view->GetAnalysisFunction(ctr, base + 0x40) != nullptr);
+
+  // On nx-aarch64, benign `bti c` (0xD503245F) and `paciasp`/`autiasp` (0xD503233F/0xD50323BF) around
+  // `svc #0x16; ret` exercise the benign-hint intrinsic path and still recognize `svcCloseHandle`.
+  std::vector<uint8_t> nx_code(0x40, 0);
+  put32(nx_code, 0x00, {0xD503245FU, 0xD40002C1U, 0xD65F03C0U});
+  put32(nx_code, 0x20, {0xD503233FU, 0xD40002C1U, 0xD50323BFU, 0xD65F03C0U});
+  auto nx_view = make_view(nx64, 0x7100000000ULL, nx_code);
+  nx_view->AddFunctionForAnalysis(nx64, 0x7100000000ULL);
+  nx_view->AddFunctionForAnalysis(nx64, 0x7100000020ULL);
+  nx_view->UpdateAnalysisAndWait();
+  auto nx_sym0 = nx_view->GetSymbolByAddress(0x7100000000ULL);
+  auto nx_sym1 = nx_view->GetSymbolByAddress(0x7100000020ULL);
+  REQUIRE(nx_sym0 != nullptr);
+  REQUIRE(nx_sym1 != nullptr);
+  CHECK_MSG(nx_sym0->GetShortName() == "svcCloseHandle", "nx_sym0=" << nx_sym0->GetShortName());
+  CHECK_MSG(nx_sym1->GetShortName().rfind("svcCloseHandle", 0) == 0, "nx_sym1=" << nx_sym1->GetShortName());
 }
 
 } // namespace

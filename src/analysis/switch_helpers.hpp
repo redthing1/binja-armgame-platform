@@ -28,6 +28,13 @@ std::optional<ParsedSwitchTable> parse_switch_table(BinaryNinja::BinaryView* vie
                                                     const SwitchHelperInfo& helper,
                                                     uint64_t func_start, uint64_t call_addr);
 
+// Synchronized helper that defines an auto-discovered switch-table DataVariable without
+// clobbering any overlapping user-defined DataVariable (or any existing DataVariable at
+// `table_addr` when `overwrite_auto` is false).
+void define_auto_switch_table_datavar(BinaryNinja::BinaryView* view, uint64_t table_addr,
+                                      size_t table_bytes, const BinaryNinja::Ref<BinaryNinja::Type>& type,
+                                      bool overwrite_auto = false);
+
 // Defines a read-only typed array DataVar covering the inline switch table if not user-defined.
 void define_switch_table_datavar(BinaryNinja::BinaryView* view, const ParsedSwitchTable& tbl);
 

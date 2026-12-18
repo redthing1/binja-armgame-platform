@@ -118,6 +118,7 @@ void store_discover_state(BinaryView* view, uint64_t gen, uint64_t round, bool d
 }
 
 void run_nds_discover(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto view = ctx->GetBinaryView();
   if (!view) return;
   auto default_plat = view->GetDefaultPlatform();
@@ -164,7 +165,9 @@ void run_nds_discover(Ref<AnalysisContext> ctx) {
       }
       return false;
     }
-    if (view->AddFunctionForAnalysis(target_plat, addr)) {
+    // Pass autoDiscovered=false: IRQ/thread callbacks lack direct code/data xrefs and would
+    // otherwise be pruned by BN's unreferenced auto-function pass.
+    if (view->AddFunctionForAnalysis(target_plat, addr, false)) {
       ++added_funcs;
       if (!auto_name.empty() && !view->GetSymbolByAddress(addr)) {
         view->DefineAutoSymbol(new Symbol(FunctionSymbol, auto_name, addr));

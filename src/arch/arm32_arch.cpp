@@ -1,11 +1,13 @@
 #include "arch/arm32_arch.hpp"
 
 #include <cstring>
+#include <type_traits>
 
 #include "arch/cp15_intrinsics.hpp"
 #include "arch/isa_filter.hpp"
+#include "arch/thumb1_arch.hpp"
 #include "arch/vfpv2.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "il.h"
 #include "lowlevelilinstruction.h"
 #include "util.hpp"
@@ -57,6 +59,15 @@ bool instr_sets_flags(const Instruction& instr) {
   }
 }
 
+// Upstream armv7.c stores 16-bit REG_LIST bitmasks in `InstructionOperand::reg` (a C enum field).
+// Reading the bitmask via memcpy avoids C++ `-fsanitize=enum` UB when the mask exceeds enum enumerators.
+inline uint32_t reg_list_mask(const InstructionOperand& op) {
+  std::underlying_type_t<Register> raw = 0;
+  static_assert(sizeof(raw) == sizeof(op.reg));
+  std::memcpy(&raw, &op.reg, sizeof(raw));
+  return static_cast<uint32_t>(raw);
+}
+
 bool can_coalesce_after(const Instruction& instr) {
   switch (instr.operation) {
     case ARMV7_BX:
@@ -65,8 +76,7 @@ bool can_coalesce_after(const Instruction& instr) {
     case ARMV7_UDF:
       return false;
     case ARMV7_POP:
-      if (instr.operands[0].cls == REG_LIST &&
-          (static_cast<uint32_t>(instr.operands[0].reg) & static_cast<uint32_t>(REG_LIST_PC)) != 0U) {
+      if (instr.operands[0].cls == REG_LIST && (reg_list_mask(instr.operands[0]) & static_cast<uint32_t>(REG_LIST_PC)) != 0U) {
         return false;
       }
       return true;
@@ -75,8 +85,7 @@ bool can_coalesce_after(const Instruction& instr) {
     case ARMV7_LDMDB:
     case ARMV7_LDMIA:
     case ARMV7_LDMIB:
-      if (instr.operands[1].cls == REG_LIST &&
-          (static_cast<uint32_t>(instr.operands[1].reg) & static_cast<uint32_t>(REG_LIST_PC)) != 0U) {
+      if (instr.operands[1].cls == REG_LIST && (reg_list_mask(instr.operands[1]) & static_cast<uint32_t>(REG_LIST_PC)) != 0U) {
         return false;
       }
       return true;
@@ -272,34 +281,42 @@ std::vector<Confidence<Ref<Type>>> ArmGameArchitecture::GetIntrinsicOutputs(uint
   return m_stockArm->GetIntrinsicOutputs(intrinsic);
 }
 
+std::vector<uint32_t> ArmGameArchitecture::GetSystemRegisters() {
+  std::vector<uint32_t> regs;
+  regs.reserve(has_vfpv2(m_profile) ? 45 : 37);
+  for (uint32_t r = REGS_APSR; r <= REGS_APSR_NZCV; ++r) regs.push_back(r);
+  if (has_vfpv2(m_profile)) {
+    for (uint32_t r = REGS_FPSID; r <= REGS_FPINST2; ++r) regs.push_back(r);
+  }
+  return regs;
+}
+
 std::vector<uint32_t> ArmGameArchitecture::GetFullWidthRegisters() {
   std::vector<uint32_t> regs;
-  regs.reserve(has_vfpv2(m_profile) ? 50 : 18);
+  regs.reserve(has_vfpv2(m_profile) ? 96 : 56);
   for (uint32_t r = REG_R0; r <= REG_R15; ++r) regs.push_back(r);
   if (has_vfpv2(m_profile)) {
     for (uint32_t s = REG_S0; s <= REG_S31; ++s) regs.push_back(s);
   }
   regs.push_back(FAKEREG_SYSCALL_INFO);
+  const auto sys = GetSystemRegisters();
+  regs.insert(regs.end(), sys.begin(), sys.end());
   return regs;
 }
 
 std::vector<uint32_t> ArmGameArchitecture::GetAllRegisters() {
-  auto regs = GetFullWidthRegisters();
-  if (has_vfpv2(m_profile)) regs.push_back(REGS_FPSCR);
-  return regs;
+  return GetFullWidthRegisters();
 }
 
 BNRegisterInfo ArmGameArchitecture::GetRegisterInfo(uint32_t reg) {
   if (reg >= REG_R0 && reg <= REG_R15) return {reg, 0, 4, NoExtend};
+  if (reg >= REGS_APSR && reg <= REGS_APSR_NZCV) return {reg, 0, 4, NoExtend};
   if (has_vfpv2(m_profile)) {
     if (reg >= REG_S0 && reg <= REG_S31) return {reg, 0, 4, NoExtend};
-    if (reg == REGS_FPSCR) return {REGS_FPSCR, 0, 4, NoExtend};
+    if (reg >= REGS_FPSID && reg <= REGS_FPINST2) return {reg, 0, 4, NoExtend};
   }
   if (reg == FAKEREG_SYSCALL_INFO) return {FAKEREG_SYSCALL_INFO, 0, 4, NoExtend};
-  if ((reg >= REG_S0 && reg <= REG_S31) || (reg >= REG_D0 && reg <= REG_D31) || (reg >= REG_Q0 && reg <= REG_Q15)) {
-    return {0, 0, 0, NoExtend};
-  }
-  return m_stockArm->GetRegisterInfo(reg);
+  return {0, 0, 0, NoExtend};
 }
 
 bool ArmGameArchitecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
@@ -528,6 +545,15 @@ bool ArmGameArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t
 
   len = 4;
   return GetLowLevelILForArmInstruction(this, addr, il, instr, 4);
+}
+
+void ArmGameArchitecture::set_thumb(Thumb1Architecture* thumb) {
+  m_thumb = thumb;
+  m_thumb_impl = thumb;
+}
+
+void ArmGameArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisContext& context) {
+  analyze_basic_blocks_with_thumb1_switches(function, context, m_thumb_impl);
 }
 
 bool ArmGameArchitecture::CanAssemble() { return m_stockArm->CanAssemble(); }

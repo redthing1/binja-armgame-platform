@@ -3,6 +3,8 @@
 #include "test_helpers.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -118,7 +120,7 @@ TEST_CASE("Thumb-to-ARM and ARM-to-Thumb veneers resolve directly to target func
             "GBA ARM->Thumb veneer must discover target on gba-thumb");
 }
 
-TEST_CASE("ARMCC __ARM_common_switch8 recovers Pass-1 CFG, table DataVar, and HLIL switch without symbols") {
+TEST_CASE("ARMCC __ARM_common_switch8 recovers CFG, table DataVar, and HLIL switch without symbols") {
   auto nds9Thumb = Platform::GetByName("nds-arm9-thumb");
   REQUIRE(nds9Thumb != nullptr);
   const uint64_t base = 0x02000000;
@@ -171,7 +173,7 @@ TEST_CASE("ARMCC __ARM_common_switch8 recovers Pass-1 CFG, table DataVar, and HL
             "missing case/default constants in HLIL:\n" << hlil);
 }
 
-TEST_CASE("GCC __gnu_thumb1_case_uqi recovers Pass-1 CFG, table DataVar, and HLIL switch without symbols") {
+TEST_CASE("GCC __gnu_thumb1_case_uqi recovers CFG, table DataVar, and HLIL switch without symbols") {
   auto gbaThumb = Platform::GetByName("gba-thumb");
   REQUIRE(gbaThumb != nullptr);
   const uint64_t base = 0x08000000;
@@ -400,6 +402,474 @@ TEST_CASE("Thumb ARMCC switch helper (tbl_reg!=r0) and ARM/Thumb inline switch c
       CHECK_MSG(fc->GetIndirectBranchesAt(ctrArm->GetArchitecture(), base + 0x08).empty(),
                 "intervening clobber word 0x" << std::hex << clob_w << " must abort ARM inline switch recovery");
     }
+  }
+}
+
+TEST_CASE("Switch table DataVariable guards preserve overlapping user DataVariables") {
+  auto gbaThumb = Platform::GetByName("gba-thumb");
+  REQUIRE(gbaThumb != nullptr);
+
+  const uint64_t base = 0x08000000ULL;
+  std::vector<uint8_t> code(0x80, 0);
+  auto view = make_view(gbaThumb, base, code);
+
+  // Case 1: User-defined array starting BEFORE table_addr and overlapping into it.
+  view->DefineUserDataVariable(base + 0x20, Type::ArrayType(Type::IntegerType(1, false), 16));
+  armgame::analysis::ParsedSwitchTable tbl1;
+  tbl1.table_addr = base + 0x24;
+  tbl1.table_bytes = 8;
+  tbl1.elem_size = 1;
+  armgame::analysis::define_switch_table_datavar(view, tbl1);
+
+  DataVariable dv1;
+  REQUIRE(view->GetDataVariableAtAddress(base + 0x24, dv1));
+  CHECK_MSG(dv1.address == base + 0x20 && !dv1.autoDiscovered,
+            "overlapping user DataVariable before table_addr was clobbered");
+
+  // Case 2: User-defined DataVariable starting INSIDE (table_addr, table_end).
+  view->DefineUserDataVariable(base + 0x44, Type::IntegerType(4, false));
+  armgame::analysis::ParsedSwitchTable tbl2;
+  tbl2.table_addr = base + 0x40;
+  tbl2.table_bytes = 8;
+  tbl2.elem_size = 1;
+  armgame::analysis::define_switch_table_datavar(view, tbl2);
+
+  DataVariable dv2;
+  CHECK_MSG(!view->GetDataVariableAtAddress(base + 0x40, dv2),
+            "auto switch table was created over an interior user DataVariable");
+  REQUIRE(view->GetDataVariableAtAddress(base + 0x44, dv2));
+  CHECK_MSG(dv2.address == base + 0x44 && !dv2.autoDiscovered,
+            "interior user DataVariable was clobbered");
+}
+
+TEST_CASE("Thumb1Architecture::AnalyzeBasicBlocks records invalid entry blocks and stops at next function") {
+  auto gbaThumb = Platform::GetByName("gba-thumb");
+  REQUIRE(gbaThumb != nullptr);
+
+  const uint64_t base = 0x08000000ULL;
+  std::vector<uint8_t> code(0x80, 0);
+  // Seed a GCC Thumb-1 switch helper at +0x00 so Thumb1Architecture::AnalyzeBasicBlocks runs its custom path.
+  put16(code, 0x00, {0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770});
+  // Invalid Thumb-1 opcode at +0x40 (0xE800 is rejected in Thumb-1).
+  put16(code, 0x40, {0xE800, 0x4770});
+  // Adjacent functions at +0x60 (`movs r0, #1`, falls through) and +0x62 (`movs r0, #2; bx lr`).
+  put16(code, 0x60, {0x2001, 0x2002, 0x4770});
+
+  auto view = make_view(gbaThumb, base, code);
+  view->AddFunctionForAnalysis(gbaThumb, base + 0x40);
+  view->AddFunctionForAnalysis(gbaThumb, base + 0x60);
+  view->AddFunctionForAnalysis(gbaThumb, base + 0x62);
+  view->UpdateAnalysisAndWait();
+
+  auto bad_fn = view->GetAnalysisFunction(gbaThumb, base + 0x40);
+  REQUIRE(bad_fn != nullptr);
+  const auto bad_bbs = bad_fn->GetBasicBlocks();
+  REQUIRE(bad_bbs.size() == 1U);
+  CHECK_MSG(bad_bbs[0]->HasInvalidInstructions(), "expected invalid-entry block to be marked invalid");
+  CHECK_MSG(bad_bbs[0]->GetLength() == 2U, "expected invalid-entry block length 2, got " << bad_bbs[0]->GetLength());
+
+  auto ft_fn = view->GetAnalysisFunction(gbaThumb, base + 0x60);
+  REQUIRE(ft_fn != nullptr);
+  const auto ft_bbs = ft_fn->GetBasicBlocks();
+  REQUIRE(ft_bbs.size() == 1U);
+  CHECK_MSG(ft_bbs[0]->GetEnd() == base + 0x62,
+            "expected fallthrough function to stop at next function start 0x" << std::hex << (base + 0x62)
+                                                                            << ", got 0x" << ft_bbs[0]->GetEnd());
+  CHECK_MSG(ft_bbs[0]->IsFallThroughToFunction(), "expected fallthrough block flag to be set");
+}
+
+TEST_CASE("Nested, veneer-reached, and mixed ARM->Thumb Thumb-1 switch helpers recover cleanly") {
+  // 1. Nested GCC __gnu_thumb1_case_uqi switches (Switch #2 inside case 1 of Switch #1).
+  {
+    auto gbaThumb = Platform::GetByName("gba-thumb");
+    REQUIRE(gbaThumb != nullptr);
+    const uint64_t base = 0x08000000ULL;
+    std::vector<uint8_t> code(0x120, 0);
+
+    // Unnamed GCC __gnu_thumb1_case_uqi @ +0x80
+    put16(code, 0x80, {0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770});
+
+    // +0x00: cmp r0, #1; bhi +0x3C (pc=0x06, delta=0x36 => imm8=0x1B => 0xD81B); bl +0x80
+    put16(code, 0x00, {0x2801, 0xD81B});
+    put_thumb_bl(code, 0x04, base + 0x04, base + 0x80);
+    // +0x08: outer table[2] = {1 (-> 0x0A), 3 (-> 0x0E)}
+    code[0x08] = 1;
+    code[0x09] = 3;
+    // +0x0A: outer case 0: movs r0, #10; bx lr
+    put16(code, 0x0A, {0x200A, 0x4770});
+    // +0x0E: outer case 1 -> inner switch on r1: movs r0, r1; cmp r0, #2; bhi +0x38 (pc=0x16, delta=0x22 => 0xD811); bl +0x80
+    put16(code, 0x0E, {0x0008, 0x2802, 0xD811});
+    put_thumb_bl(code, 0x14, base + 0x14, base + 0x80);
+    // +0x18: inner table[3] = {2 (-> 0x1C), 4 (-> 0x20), 6 (-> 0x24)}, pad=0
+    code[0x18] = 2;
+    code[0x19] = 4;
+    code[0x1A] = 6;
+    code[0x1B] = 0;
+    put16(code, 0x1C, {0x2029, 0x4770}); // 0x29 (41)
+    put16(code, 0x20, {0x202A, 0x4770}); // 0x2A (42)
+    put16(code, 0x24, {0x202B, 0x4770}); // 0x2B (43)
+    put16(code, 0x38, {0x202C, 0x4770}); // 0x2C (44, inner default)
+    put16(code, 0x3C, {0x2063, 0x4770}); // 0x63 (99, outer default)
+
+    auto view = make_view(gbaThumb, base, code);
+    view->AddFunctionForAnalysis(gbaThumb, base);
+    view->UpdateAnalysisAndWait();
+
+    DataVariable dv_outer, dv_inner;
+    CHECK_MSG(view->GetDataVariableAtAddress(base + 0x08, dv_outer) && dv_outer.address == base + 0x08,
+              "expected outer switch table DataVar at +0x08");
+    CHECK_MSG(view->GetDataVariableAtAddress(base + 0x18, dv_inner) && dv_inner.address == base + 0x18,
+              "expected inner switch table DataVar at +0x18");
+
+    auto fn = view->GetAnalysisFunction(gbaThumb, base);
+    REQUIRE(fn != nullptr);
+    const std::string hlil = dump_hlil(fn);
+    CHECK_MSG(hlil.find("0xa") != std::string::npos && hlil.find("0x29") != std::string::npos &&
+                  hlil.find("0x2a") != std::string::npos && hlil.find("0x2b") != std::string::npos &&
+                  hlil.find("0x2c") != std::string::npos && hlil.find("0x63") != std::string::npos,
+              "nested Thumb-1 switches missing leaf constants in HLIL:\n" << hlil);
+  }
+
+  // 2. Veneer-reached ARMCC __ARM_common_switch8 (Thumb `bl veneer` -> ARM helper on GBA Thumb-1).
+  {
+    auto gbaThumb = Platform::GetByName("gba-thumb");
+    REQUIRE(gbaThumb != nullptr);
+    const uint64_t base = 0x08000000ULL;
+    std::vector<uint8_t> code(0x100, 0);
+
+    // Thumb->ARM veneer @ +0x80: bx pc; nop; b +0xA0 (pc=0x8C, delta=0x14 => imm24=5 => 0xEA000005)
+    put16(code, 0x80, {0x4778, 0x46C0});
+    put32(code, 0x84, {0xEA000005});
+    // ARM-mode RVCT __ARM_common_switch8 @ +0xA0
+    put32(code, 0xA0, {0xE55EC001, 0xE150000C, 0x21A0000C, 0xE7DEC000, 0xE08EE08C, 0xE12FFF1E});
+
+    // Thumb caller @ +0x00: bl +0x80 (veneer -> helper)
+    put_thumb_bl(code, 0x00, base + 0x00, base + 0x80);
+    code[0x04] = 2; // N = 2
+    code[0x05] = 2; // +0x04 + 4 = +0x08
+    code[0x06] = 4; // +0x04 + 8 = +0x0C
+    code[0x07] = 6; // +0x04 + 12 = +0x10 (default)
+    put16(code, 0x08, {0x2011, 0x4770}); // 0x11
+    put16(code, 0x0C, {0x2022, 0x4770}); // 0x22
+    put16(code, 0x10, {0x2033, 0x4770}); // 0x33
+
+    auto view = make_view(gbaThumb, base, code);
+    view->AddFunctionForAnalysis(gbaThumb, base);
+    view->UpdateAnalysisAndWait();
+
+    auto fn = view->GetAnalysisFunction(gbaThumb, base);
+    REQUIRE(fn != nullptr);
+    const std::string hlil = dump_hlil(fn);
+    CHECK_MSG(hlil.find("switch") != std::string::npos && hlil.find("0x11") != std::string::npos &&
+                  hlil.find("0x22") != std::string::npos && hlil.find("0x33") != std::string::npos,
+              "veneer-reached Thumb-1 switch helper failed, HLIL:\n" << hlil);
+  }
+
+  // 3. Mixed ARM-entry function (`nds-arm9`) branching via ARM pointer table into a Thumb-1 switch helper block!
+  {
+    auto nds9Arm = Platform::GetByName("nds-arm9");
+    REQUIRE(nds9Arm != nullptr);
+    const uint64_t base = 0x02000000ULL;
+    std::vector<uint8_t> code(0x100, 0);
+
+    // ARM-mode RVCT __ARM_common_switch8 @ +0xA0
+    put32(code, 0xA0, {0xE55EC001, 0xE150000C, 0x21A0000C, 0xE7DEC000, 0xE08EE08C, 0xE12FFF1E});
+
+    // ARM entry @ +0x00: cmp r0, #1; ldrls pc, [pc, r0, lsl #2]; b +0x38 (default); table @ +0x0C
+    put32(code, 0x00, {0xE3500001U, 0x979FF100U, 0xEA00000AU,
+                       static_cast<uint32_t>(base + 0x14), static_cast<uint32_t>((base + 0x1C) | 1U)});
+    // +0x14 (ARM case 0): mov r0, #5; bx lr
+    put32(code, 0x14, {0xE3A00005U, 0xE12FFF1EU});
+    // +0x1C (Thumb case 1): movs r0, r1; nop; blx +0xA0
+    put16(code, 0x1C, {0x0008, 0x46C0});
+    put_thumb_blx_arm(code, 0x20, base + 0x20, base + 0xA0);
+    // +0x24: switch8 table: N=2, off0=2 (+0x28), off1=4 (+0x2C), def=6 (+0x30)
+    code[0x24] = 2;
+    code[0x25] = 2;
+    code[0x26] = 4;
+    code[0x27] = 6;
+    put16(code, 0x28, {0x2033, 0x4770}); // 0x33
+    put16(code, 0x2C, {0x2034, 0x4770}); // 0x34
+    put16(code, 0x30, {0x2035, 0x4770}); // 0x35
+    // +0x38 (ARM default): mov r0, #0; bx lr
+    put32(code, 0x38, {0xE3A00000U, 0xE12FFF1EU});
+
+    auto view = make_view(nds9Arm, base, code);
+    view->AddFunctionForAnalysis(nds9Arm, base);
+    view->UpdateAnalysisAndWait();
+
+    DataVariable dv_thumb_tbl;
+    CHECK_MSG(view->GetDataVariableAtAddress(base + 0x24, dv_thumb_tbl) && dv_thumb_tbl.address == base + 0x24,
+              "expected Thumb switch table DataVar at +0x24 in mixed ARM-entry function");
+
+    auto fn = view->GetAnalysisFunction(nds9Arm, base);
+    REQUIRE(fn != nullptr);
+    const std::string hlil = dump_hlil(fn);
+    CHECK_MSG(hlil.find("return 5") != std::string::npos && hlil.find("0x33") != std::string::npos &&
+                  hlil.find("0x34") != std::string::npos && hlil.find("0x35") != std::string::npos,
+              "mixed ARM->Thumb switch helper missing constants in HLIL:\n" << hlil);
+  }
+}
+
+TEST_CASE("Thumb-1 switch helper respects user indirect branch overrides and reflects live table edits") {
+  auto gbaThumb = Platform::GetByName("gba-thumb");
+  REQUIRE(gbaThumb != nullptr);
+  const uint64_t base = 0x08000000ULL;
+
+  auto make_uqi_code = [&]() {
+    std::vector<uint8_t> code(0x100, 0);
+    put16(code, 0x80, {0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770});
+    put16(code, 0x00, {0x2802, 0xD809});
+    put_thumb_bl(code, 0x04, base + 0x04, base + 0x80);
+    code[0x08] = 2; // -> +0x0C
+    code[0x09] = 4; // -> +0x10
+    code[0x0A] = 6; // -> +0x14
+    code[0x0B] = 0;
+    put16(code, 0x0C, {0x200B, 0x4770}); // 0x0B
+    put16(code, 0x10, {0x2016, 0x4770}); // 0x16
+    put16(code, 0x14, {0x2021, 0x4770}); // 0x21
+    put16(code, 0x18, {0x204D, 0x4770}); // 0x4D (default)
+    put16(code, 0x1C, {0x2058, 0x4770}); // 0x58 (alternate case target for live edit)
+    return code;
+  };
+
+  // 1. Non-tautological superset user override: adding an extra target (+0x1C) keeps all 3 table blocks
+  //    present in the function, proving both try_thumb1_switch_helper and lifted_rewrites honor the override.
+  {
+    auto view = make_view(gbaThumb, base, make_uqi_code());
+    view->AddFunctionForAnalysis(gbaThumb, base);
+    view->UpdateAnalysisAndWait();
+
+    auto fn = view->GetAnalysisFunction(gbaThumb, base);
+    REQUIRE(fn != nullptr);
+    auto arch = gbaThumb->GetArchitecture();
+    CHECK(fn->GetIndirectBranchesAt(arch, base + 0x04).size() == 3U);
+    CHECK(dump_hlil(fn).find("switch") != std::string::npos);
+
+    fn->SetUserIndirectBranches(arch, base + 0x04,
+                                {ArchAndAddr(arch, base + 0x0C), ArchAndAddr(arch, base + 0x10),
+                                 ArchAndAddr(arch, base + 0x14), ArchAndAddr(arch, base + 0x1C)});
+    view->UpdateAnalysisAndWait();
+
+    const auto ibs = fn->GetIndirectBranchesAt(arch, base + 0x04);
+    REQUIRE(ibs.size() == 4U);
+    for (const auto& ib : ibs) {
+      CHECK_MSG(!ib.autoDefined, "user indirect branch override was clobbered by auto recovery");
+    }
+    CHECK_MSG(fn->GetBasicBlockAtAddress(arch, base + 0x1C) != nullptr,
+              "expected user-added target block +0x1C in CFG");
+    CHECK_MSG(dump_hlil(fn).find("switch") == std::string::npos,
+              "lifted_rewrites must not contradict mismatched superset user indirect branches");
+  }
+
+  // 2. Automatic live byte edit >24 bytes into a 30-entry inline switch table (NO manual fn->Reanalyze()).
+  {
+    std::vector<uint8_t> code(0x100, 0);
+    put16(code, 0x80, {0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770});
+    // +0x00: cmp r0, #29 (0x281D); bhi +0x32 (pc=0x06, delta=0x2C => imm8=0x16 => 0xD816); bl +0x80
+    put16(code, 0x00, {0x281D, 0xD816});
+    put_thumb_bl(code, 0x04, base + 0x04, base + 0x80);
+    // +0x08..+0x25: 30-byte table targeting +0x26 (off=15) and +0x2A (off=17).
+    for (size_t k = 0; k < 30; ++k) {
+      code[0x08 + k] = (k % 2 == 0) ? 15 : 17;
+    }
+    put16(code, 0x26, {0x200B, 0x4770}); // 0x0B
+    put16(code, 0x2A, {0x2016, 0x4770}); // 0x16
+    put16(code, 0x2E, {0x2058, 0x4770}); // 0x58 (alternate case target for live edit)
+    put16(code, 0x32, {0x204D, 0x4770}); // 0x4D (default)
+
+    auto view = make_view(gbaThumb, base, code);
+    view->AddFunctionForAnalysis(gbaThumb, base);
+    view->UpdateAnalysisAndWait();
+
+    auto fn = view->GetAnalysisFunction(gbaThumb, base);
+    REQUIRE(fn != nullptr);
+    CHECK(dump_hlil(fn).find("0x58") == std::string::npos);
+
+    // Patch entry #28 at +0x24 (28 bytes into the table, outside the 24-byte lookback window)
+    // and rely solely on EditInvalidationNotification + UpdateAnalysisAndWait() (no manual Reanalyze).
+    const uint8_t new_off = 19; // 0x08 + 2*19 = 0x2E
+    REQUIRE(view->Write(base + 0x24, &new_off, 1) == 1);
+    view->UpdateAnalysisAndWait();
+
+    bool saw_2e = false;
+    for (const auto& ib : fn->GetIndirectBranchesAt(gbaThumb->GetArchitecture(), base + 0x04)) {
+      if (ib.destAddr == base + 0x2E) saw_2e = true;
+    }
+    CHECK_MSG(saw_2e, "expected automatic live-edit invalidation to pick up +0x2E from entry #28");
+    const std::string hlil = dump_hlil(fn);
+    CHECK_MSG(hlil.find("0x58") != std::string::npos, "expected live-edited case constant 0x58 in HLIL:\n" << hlil);
+  }
+}
+
+TEST_CASE("Thumb-1 switch neutralizes synthetic table jump, preserves tail-called default, and survives BNDB reopen") {
+  // 1. Inline table bytes matching Thumb `bx r3` (0x4718 = {0x18, 0x47}) must NEVER be fed to match_call_via.
+  {
+    auto gbaThumb = Platform::GetByName("gba-thumb");
+    REQUIRE(gbaThumb != nullptr);
+    const uint64_t base = 0x08000000ULL;
+    std::vector<uint8_t> code(0x100, 0);
+
+    put16(code, 0xC0, {0xB402, 0x4671, 0x0849, 0x0049, 0x5C09, 0x0049, 0x448E, 0xBC02, 0x4770});
+    // +0x00: cmp r0, #1; bhi +0xA0 (pc=0x06, delta=0x9A => imm8=0x4D => 0xD84D); bl +0xC0
+    put16(code, 0x00, {0x2801, 0xD84D});
+    put_thumb_bl(code, 0x04, base + 0x04, base + 0xC0);
+    // +0x08: table bytes {0x18, 0x47} == Thumb `bx r3` (0x4718)! Targets: +0x38, +0x96.
+    code[0x08] = 0x18;
+    code[0x09] = 0x47;
+    put16(code, 0x38, {0x2011, 0x4770}); // 0x11
+    put16(code, 0x96, {0x2022, 0x4770}); // 0x22
+    put16(code, 0xA0, {0x2033, 0x4770}); // 0x33 (default)
+
+    auto view = make_view(gbaThumb, base, code);
+    view->AddFunctionForAnalysis(gbaThumb, base);
+    view->UpdateAnalysisAndWait();
+
+    auto fn = view->GetAnalysisFunction(gbaThumb, base);
+    REQUIRE(fn != nullptr);
+    auto lifted = fn->GetLiftedIL();
+    REQUIRE(lifted != nullptr);
+    for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+      const auto ins = lifted->GetInstruction(i);
+      CHECK_MSG(ins.operation != LLIL_TAILCALL,
+                "synthetic table jump was wrongly rewritten to LLIL_TAILCALL via raw table bytes");
+    }
+    const std::string hlil = dump_hlil(fn);
+    CHECK_MSG(hlil.find("switch") != std::string::npos && hlil.find("0x11") != std::string::npos &&
+                  hlil.find("0x22") != std::string::npos && hlil.find("0x33") != std::string::npos,
+              "expected clean HLIL switch despite bx-r3-shaped table bytes:\n" << hlil);
+  }
+
+  // 2. ARMCC __ARM_common_switch8 whose default_target starts an existing function must tail-call it, not drop it.
+  {
+    auto nds9Thumb = Platform::GetByName("nds-arm9-thumb");
+    REQUIRE(nds9Thumb != nullptr);
+    const uint64_t base = 0x02000000ULL;
+    std::vector<uint8_t> code(0x100, 0);
+
+    put32(code, 0x80, {0xE55EC001, 0xE150000C, 0x21A0000C, 0xE7DEC000, 0xE08EE08C, 0xE12FFF1E});
+    put_thumb_blx_arm(code, 0x00, base + 0x00, base + 0x80);
+    code[0x04] = 3;
+    code[0x05] = 3; // +0x0A
+    code[0x06] = 5; // +0x0E
+    code[0x07] = 7; // +0x12
+    code[0x08] = 9; // +0x16 (existing function!)
+    code[0x09] = 0;
+    put16(code, 0x0A, {0x200A, 0x4770});
+    put16(code, 0x0E, {0x2014, 0x4770});
+    put16(code, 0x12, {0x201E, 0x4770});
+    put16(code, 0x16, {0x2063, 0x4770});
+
+    auto view = make_view(nds9Thumb, base, code);
+    view->DefineAutoSymbol(new Symbol(FunctionSymbol, "switch_default_tail", base + 0x16));
+    view->AddFunctionForAnalysis(nds9Thumb, base + 0x16);
+    view->AddFunctionForAnalysis(nds9Thumb, base + 0x00);
+    view->UpdateAnalysisAndWait();
+
+    auto fn = view->GetAnalysisFunction(nds9Thumb, base + 0x00);
+    REQUIRE(fn != nullptr);
+    const std::string hlil = dump_hlil(fn);
+    CHECK_MSG(hlil.find("switch") != std::string::npos && hlil.find("switch_default_tail") != std::string::npos &&
+                  hlil.find("0xa") != std::string::npos && hlil.find("0x14") != std::string::npos &&
+                  hlil.find("0x1e") != std::string::npos,
+              "expected tail-called default_target preserved in HLIL:\n" << hlil);
+  }
+
+  // 3. Thumb-1 switch helper function survives .bndb save & reopen cleanly with 0 translation errors.
+  {
+    struct TransErrCapture final : public LogListener {
+      std::mutex mu;
+      std::vector<std::string> errors;
+      void LogMessage(size_t, BNLogLevel level, const std::string& msg, const std::string&, size_t) override {
+        if (level >= ErrorLog &&
+            (msg.find("Failed to translate saved") != std::string::npos ||
+             msg.find("Unable to restore arch id mappings") != std::string::npos)) {
+          std::lock_guard<std::mutex> lk(mu);
+          errors.push_back(msg);
+        }
+      }
+      BNLogLevel GetLogLevel() override { return ErrorLog; }
+    };
+
+    auto nds9Thumb = Platform::GetByName("nds-arm9-thumb");
+    REQUIRE(nds9Thumb != nullptr);
+    const uint64_t base = 0x02000000ULL;
+    std::vector<uint8_t> code(0x100, 0);
+    put32(code, 0x80, {0xE55EC001, 0xE150000C, 0x21A0000C, 0xE7DEC000, 0xE08EE08C, 0xE12FFF1E});
+    put_thumb_blx_arm(code, 0x00, base + 0x00, base + 0x80);
+    code[0x04] = 3;
+    code[0x05] = 3;
+    code[0x06] = 5;
+    code[0x07] = 7;
+    code[0x08] = 9;
+    code[0x09] = 0;
+    put16(code, 0x0A, {0x200A, 0x4770});
+    put16(code, 0x0E, {0x2014, 0x4770});
+    put16(code, 0x12, {0x201E, 0x4770});
+    put16(code, 0x16, {0x2063, 0x4770});
+
+    struct ScopedListener {
+      LogListener* l;
+      explicit ScopedListener(LogListener* listener) : l(listener) { LogListener::RegisterLogListener(l); }
+      ~ScopedListener() { LogListener::UnregisterLogListener(l); }
+    };
+    struct ScopedTempFile {
+      std::filesystem::path p;
+      explicit ScopedTempFile(std::filesystem::path path) : p(std::move(path)) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+      }
+      ~ScopedTempFile() {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+      }
+    };
+
+    struct ScopedViewClose {
+      Ref<BinaryView> bv;
+      explicit ScopedViewClose(Ref<BinaryView> v) : bv(std::move(v)) {}
+      ~ScopedViewClose() {
+        if (bv && bv->GetFile()) bv->GetFile()->Close();
+      }
+    };
+
+    ScopedTempFile tmp(std::filesystem::temp_directory_path() / "armgame_thumb1_switch_reopen.bndb");
+
+    {
+      DataBuffer buf(code.data(), code.size());
+      const std::string opts =
+          R"({"loader.architecture":"thumb-v5te","loader.platform":"nds-arm9-thumb","loader.imageBase":33554432,"loader.entryPointOffset":0,"analysis.linearSweep.autorun":false,"analysis.pointerSweep.autorun":false})";
+      ScopedViewClose closer(Load(buf, false, opts));
+      auto& bv = closer.bv;
+      REQUIRE(bv != nullptr);
+      bv->AddFunctionForAnalysis(nds9Thumb, base);
+      bv->UpdateAnalysisAndWait();
+      REQUIRE(bv->CreateDatabase(tmp.p.string()));
+    }
+
+    TransErrCapture cap;
+    {
+      ScopedListener guard(&cap);
+      ScopedViewClose closer(Load(tmp.p.string(), true));
+      auto& bv2 = closer.bv;
+      REQUIRE(bv2 != nullptr);
+      bv2->UpdateAnalysisAndWait();
+
+      DataVariable dv;
+      CHECK_MSG(bv2->GetDataVariableAtAddress(base + 0x04, dv) && dv.address == base + 0x04,
+                "expected switch table DataVar preserved across reopen");
+      auto fn2 = bv2->GetAnalysisFunction(nds9Thumb, base);
+      REQUIRE(fn2 != nullptr);
+      CHECK(fn2->GetIndirectBranchesAt(nds9Thumb->GetArchitecture(), base).size() == 4U);
+      const std::string hlil2 = dump_hlil(fn2);
+      CHECK_MSG(hlil2.find("switch") != std::string::npos && hlil2.find("0xa") != std::string::npos &&
+                    hlil2.find("0x14") != std::string::npos && hlil2.find("0x1e") != std::string::npos &&
+                    hlil2.find("0x63") != std::string::npos,
+                "Thumb-1 switch HLIL degraded after .bndb reopen:\n" << hlil2);
+    }
+
+    CHECK_MSG(cap.errors.empty(), "Thumb-1 switch reopen produced translation errors: "
+                                      << (cap.errors.empty() ? "" : cap.errors[0]));
   }
 }
 

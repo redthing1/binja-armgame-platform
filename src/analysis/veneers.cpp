@@ -170,7 +170,7 @@ std::optional<ResolvedVeneer> resolve_arm_after_bx_pc(BinaryView* view, uint64_t
   // Unconditional ARM `b target` (`0xEAxxxxxx`) directly after Thumb `bx pc`.
   if ((w & 0xFF000000U) == 0xEA000000U) {
     const int64_t off = static_cast<int64_t>(sext24(w)) * 4;
-    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(arm_addr) + 8 + off);
+    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(arm_addr) + 8 + off) & 0xFFFFFFFFULL;
     if (is_exec_addr(view, dst)) return ResolvedVeneer{dst, false};
   }
   return std::nullopt;

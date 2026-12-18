@@ -15,6 +15,7 @@ constexpr uint32_t kArm64SysregTpidrroEl0 = 56963;
 class Aarch64TlsHook : public BinaryNinja::ArchitectureHook {
   std::unordered_set<uint32_t> m_scalar_fp_regs;
   uint32_t m_v[32]{};
+  uint32_t m_syscall_info = BN_INVALID_REGISTER;
 
  public:
   explicit Aarch64TlsHook(BinaryNinja::Architecture* base);

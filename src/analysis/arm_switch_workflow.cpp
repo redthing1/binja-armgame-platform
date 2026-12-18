@@ -4,9 +4,12 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "analysis/metadata.hpp"
+#include "analysis/switch_helpers.hpp"
+#include "analysis/veneers.hpp"
 #include "lowlevelilinstruction.h"
 #include "util.hpp"
 
@@ -342,14 +345,13 @@ void try_arm_inline_switch(BinaryView* view, Function* fn, Architecture* arch, P
       if (tgt >= table_va && tgt < table_end) return;
       if (tgt + 0x8000ULL < fn_start || tgt > fn_start + 0x40000ULL) return;
       if (seen.insert(tgt).second) {
-        targets.emplace_back(tgt_thumb ? thumb_arch.GetPtr() : arch, tgt);
+        Ref<Architecture> tgt_arch = tgt_thumb ? thumb_arch : Ref<Architecture>(arch);
+        targets.emplace_back(tgt_arch, tgt);
       }
     }
     if (targets.size() >= 2) {
-      DataVariable existing;
-      if (!view->GetDataVariableAtAddress(table_va, existing)) {
-        view->DefineDataVariable(table_va, Type::ArrayType(Type::PointerType(4, Type::VoidType()), count));
-      }
+      define_auto_switch_table_datavar(view, table_va, static_cast<size_t>(count) * 4U,
+                                       Type::ArrayType(Type::PointerType(4, Type::VoidType()), count), false);
       fn->SetAutoIndirectBranches(arch, last_addr, targets);
     }
   }
@@ -562,14 +564,86 @@ void try_thumb1_inline_switch(BinaryView* view, Function* fn, Architecture* arch
     if (seen.insert(tgt).second) targets.emplace_back(arch, tgt);
   }
   if (targets.size() >= 2) {
-    DataVariable existing;
-    if (!view->GetDataVariableAtAddress(table_va, existing)) {
-      Ref<Type> et = is_mov_pc ? Type::PointerType(4, Type::VoidType())
-                               : Type::IntegerType(elem_size, elem_signed);
-      view->DefineDataVariable(table_va, Type::ArrayType(et, count));
-    }
+    Ref<Type> et = is_mov_pc ? Type::PointerType(4, Type::VoidType())
+                             : Type::IntegerType(elem_size, elem_signed);
+    define_auto_switch_table_datavar(view, table_va, table_bytes, Type::ArrayType(et, count), false);
     fn->SetAutoIndirectBranches(arch, dispatch_addr, targets);
   }
+}
+
+bool try_thumb1_switch_helper(BinaryView* view, Function* fn, Architecture* arch, Platform* plat,
+                              const Ref<BasicBlock>& bb,
+                              const std::unordered_map<uint64_t, SwitchHelperInfo>& helper_map) {
+  if (helper_map.empty() || bb->GetLength() < 4) return false;
+  const uint64_t call_addr = bb->GetEnd() - 4;
+  uint8_t b[4]{};
+  if (view->Read(b, call_addr, 4) != 4) return false;
+  const uint16_t hw0 = rd_u16_le(b);
+  // In Thumb-1, 0xF000..0xF7FF is exclusively the leading halfword of a 32-bit BL / BLX.
+  if (hw0 < 0xF000U || hw0 > 0xF7FFU) return false;
+
+  const auto existing = fn->GetIndirectBranchesAt(arch, call_addr);
+  for (const auto& ib : existing) {
+    if (!ib.autoDefined) return true; // Preserve explicit user indirect-branch overrides.
+  }
+
+  InstructionInfo info;
+  if (!arch->GetInstructionInfo(b, call_addr, 4, info) || info.length != 4) return false;
+
+  const bool is_armv4t = is_gba_platform(plat) || is_nds7_platform(plat);
+  for (size_t i = 0; i < info.branchCount; ++i) {
+    if (info.branchType[i] != CallDestination) continue;
+    uint64_t call_target = info.branchTarget[i] & ~1ULL;
+    auto hit = helper_map.find(call_target);
+    if (hit == helper_map.end()) {
+      const bool target_is_thumb = info.branchArch[i] ? (info.branchArch[i] == arch->GetObject()) : true;
+      if (auto resolved = resolve_veneer(view, call_target, target_is_thumb, is_armv4t, false)) {
+        hit = helper_map.find(resolved->target & ~1ULL);
+      }
+    }
+    if (hit == helper_map.end()) continue;
+    auto tbl = parse_switch_table(view, arch, hit->second, fn->GetStart(), call_addr);
+    if (!tbl) continue;
+
+    std::set<uint64_t> unique_targets(tbl->case_targets.begin(), tbl->case_targets.end());
+    if (tbl->default_target) unique_targets.insert(*tbl->default_target);
+    if (unique_targets.empty()) continue;
+
+    bool matches_existing = (existing.size() == unique_targets.size());
+    if (matches_existing) {
+      std::set<uint64_t> cur;
+      for (const auto& ib : existing) {
+        if (!ib.destArch || ib.destArch->GetObject() != arch->GetObject()) {
+          matches_existing = false;
+          break;
+        }
+        cur.insert(ib.destAddr);
+      }
+      if (matches_existing) matches_existing = (cur == unique_targets);
+    }
+
+    bool table_datavar_matches = false;
+    DataVariable existing_dv;
+    if (view->GetDataVariableAtAddress(tbl->table_addr, existing_dv) && existing_dv.address == tbl->table_addr) {
+      if (!existing_dv.autoDiscovered) {
+        table_datavar_matches = true; // Never overwrite user DataVariables.
+      } else if (existing_dv.type.GetValue() && existing_dv.type->GetWidth() == tbl->table_bytes) {
+        table_datavar_matches = true;
+      }
+    }
+    if (!table_datavar_matches) {
+      define_switch_table_datavar(view, *tbl);
+    }
+
+    if (!matches_existing) {
+      std::vector<ArchAndAddr> targets;
+      targets.reserve(unique_targets.size());
+      for (uint64_t t : unique_targets) targets.emplace_back(arch, t);
+      fn->SetAutoIndirectBranches(arch, call_addr, targets);
+    }
+    return true;
+  }
+  return false;
 }
 
 void run_arm_inline_switch_recovery(Ref<AnalysisContext> ctx) {
@@ -580,6 +654,12 @@ void run_arm_inline_switch_recovery(Ref<AnalysisContext> ctx) {
   auto plat = fn->GetPlatform();
   if (!plat || is_nx64_platform(plat) || !is_armgame_platform(plat)) return;
 
+  std::shared_ptr<const SwitchHelperMap> helper_map;
+  auto get_helper_map = [&]() -> const SwitchHelperMap& {
+    if (!helper_map) helper_map = get_switch_helper_map(view);
+    return *helper_map;
+  };
+
   for (const auto& bb : fn->GetBasicBlocks()) {
     if (!bb) continue;
     auto bb_arch = bb->GetArchitecture();
@@ -589,6 +669,16 @@ void run_arm_inline_switch_recovery(Ref<AnalysisContext> ctx) {
     if (is_thumb) {
       // Pure 16-bit Thumb-1 scanner applies only to Thumb-1 architectures (not Thumb-2 nx-aarch32-thumb).
       if (!is_nx32_platform(plat)) {
+        if (bb->GetLength() >= 4) {
+          uint8_t lead[2]{};
+          if (view->Read(lead, bb->GetEnd() - 4, 2) == 2) {
+            const uint16_t hw0 = rd_u16_le(lead);
+            if (hw0 >= 0xF000U && hw0 <= 0xF7FFU &&
+                try_thumb1_switch_helper(view, fn, bb_arch, plat, bb, get_helper_map())) {
+              continue;
+            }
+          }
+        }
         try_thumb1_inline_switch(view, fn, bb_arch, bb);
       }
     } else {
@@ -622,7 +712,7 @@ bool register_arm_switch_workflow(Workflow* fnWorkflow) {
     }
   })";
   auto act = fnWorkflow->RegisterActivity(kConfig, run_arm_inline_switch_recovery);
-  return act && fnWorkflow->Insert("core.function.generateMediumLevelIL", "analysis.armgame.inlineSwitches");
+  return act && fnWorkflow->InsertAfter("core.function.analyzeIndirectBranches", "analysis.armgame.inlineSwitches");
 }
 
 } // namespace armgame::analysis

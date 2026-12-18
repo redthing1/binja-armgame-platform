@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "analysis/metadata.hpp"
@@ -12,7 +16,7 @@
 #include "analysis/veneers.hpp"
 #include "arch/aarch64_hook.hpp"
 #include "arch/cp15_intrinsics.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "il.h"
 #include "lowlevelilinstruction.h"
 #include "util.hpp"
@@ -109,6 +113,7 @@ bool is_armv4t_thumb_interwork_ret(BinaryView* view, Function* fn, const LowLeve
 }
 
 void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto fn = ctx->GetFunction();
   auto view = ctx->GetBinaryView();
   auto llil = ctx->GetLiftedILFunction();
@@ -128,31 +133,31 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
   // Per-block architecture lookup so mixed ARM/Thumb functions use exact block ISA.
   const FunctionArchLookup block_arches(fn);
 
-  // Cache view metadata ONCE per function instead of deserializing per instruction.
-  std::optional<LoaderContext> cached_lctx;
-  std::unordered_map<uint64_t, SwitchHelperInfo> helper_map;
+  // Fetch cached view metadata once per function (O(1) shared_ptr lookup).
+  std::shared_ptr<const LoaderContext> cached_lctx;
+  std::shared_ptr<const SwitchHelperMap> helper_map;
   if (check_arm_stubs) {
-    cached_lctx = load_loader_context(view);
+    cached_lctx = get_loader_context(view);
     if (!is_nx32) {
-      for (const auto& h : load_switch_helpers(view)) {
-        helper_map[h.address & ~1ULL] = h;
-      }
+      helper_map = get_switch_helper_map(view);
     }
   }
   auto lookup_helper = [&](uint64_t addr) -> std::optional<SwitchHelperInfo> {
-    auto it = helper_map.find(addr & ~1ULL);
-    if (it != helper_map.end()) return it->second;
+    if (!helper_map) return std::nullopt;
+    auto it = helper_map->find(addr & ~1ULL);
+    if (it != helper_map->end()) return it->second;
     return std::nullopt;
   };
 
   bool changed = false;
   bool appended_trampoline = false;
+  std::deque<LowLevelILLabel> trampoline_labels;
   const size_t count = llil->GetInstructionCount();
   const bool last_was_terminator = (count > 0) && is_llil_terminator(llil->GetInstruction(count - 1).operation);
 
   for (size_t i = 0; i < count; ++i) {
     const auto instr = llil->GetInstruction(i);
-    Architecture* arch = is_nx64 ? fn_arch.GetPtr() : block_arches.at(instr.address);
+    Ref<Architecture> arch = is_nx64 ? fn_arch : block_arches.at(instr.address);
     const bool block_thumb = !is_nx64 && is_thumb_arch(arch);
     llil->SetCurrentAddress(arch, instr.address);
 
@@ -207,7 +212,7 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
       const bool target_thumb = call_target_is_thumb(view, arch, instr.address, raw_target);
 
       // 3a. Thumb switch-table helper (direct or via veneer) -> JumpTo.
-      if (instr.operation == LLIL_CALL && block_thumb && !is_nx32 && !helper_map.empty()) {
+      if (instr.operation == LLIL_CALL && block_thumb && !is_nx32 && helper_map && !helper_map->empty()) {
         auto helper = lookup_helper(target);
         if (!helper) {
           if (auto resolved = resolve_veneer(view, target, target_thumb, is_armv4t, false)) {
@@ -216,27 +221,97 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
         }
         if (helper) {
           if (auto tbl = parse_switch_table(view, arch, *helper, fn->GetStart(), instr.address)) {
-            std::map<uint64_t, BNLowLevelILLabel*> case_labels;
-            bool all_found = !tbl->case_targets.empty();
-            for (size_t idx = 0; idx < tbl->case_targets.size(); ++idx) {
-              BNLowLevelILLabel* lbl = llil->GetLabelForAddress(arch, tbl->case_targets[idx]);
-              if (!lbl) {
-                all_found = false;
-                break;
+            // DefaultLiftFunction always appends a synthetic `jump(call_addr + 4)` (inline table start)
+            // after `call(helper)` because `call_addr + 4` is not a basic block label. Neutralize it
+            // unconditionally and skip visiting `i + 1` so neither `core.function.analyzeIndirectBranches`
+            // (Pass 1) nor `match_call_via`/`resolve_veneer` (Pass 2) ever inspects raw switch-table bytes.
+            bool skip_next_synth_jump = false;
+            if (i + 1 < count) {
+              const auto next_instr = llil->GetInstruction(i + 1);
+              if (next_instr.address == instr.address && next_instr.operation == LLIL_JUMP) {
+                const auto ndst = next_instr.GetDestExpr<LLIL_JUMP>();
+                if ((ndst.operation == LLIL_CONST_PTR || ndst.operation == LLIL_CONST) &&
+                    static_cast<uint64_t>(ndst.GetConstant()) == instr.address + 4ULL) {
+                  llil->ReplaceExpr(next_instr.exprIndex, llil->Undefined());
+                  changed = true;
+                  skip_next_synth_jump = true;
+                }
               }
-              case_labels[idx] = lbl;
             }
+
+            // If the user explicitly overrode indirect branch targets (address or arch) to a different set,
+            // do not contradict their CFG override with an automatic table JumpTo. Also record resolved
+            // Thumb targets so targets skipped by stock DefaultAnalyzeBasicBlocks as existing function starts
+            // can be lowered to TailCall trampolines instead of dropping default_target or breaking the switch.
+            bool skip_due_to_user_override = false;
+            const auto existing_ibs = fn->GetIndirectBranchesAt(arch, instr.address);
+            bool has_user_ib = false;
+            std::set<std::pair<BNArchitecture*, uint64_t>> user_targets;
+            std::set<uint64_t> resolved_thumb_targets;
+            for (const auto& ib : existing_ibs) {
+              BNArchitecture* dst_raw = ib.destArch ? ib.destArch->GetObject() : nullptr;
+              if (!ib.autoDefined) {
+                has_user_ib = true;
+                user_targets.emplace(dst_raw, ib.destAddr);
+              }
+              if (dst_raw == arch->GetObject()) {
+                resolved_thumb_targets.insert(ib.destAddr);
+              }
+            }
+            if (has_user_ib) {
+              std::set<std::pair<BNArchitecture*, uint64_t>> tbl_targets;
+              for (uint64_t t : tbl->case_targets) tbl_targets.emplace(arch->GetObject(), t);
+              if (tbl->default_target) tbl_targets.emplace(arch->GetObject(), *tbl->default_target);
+              if (user_targets != tbl_targets) skip_due_to_user_override = true;
+            }
+
+            auto thumb_plat = platform_for_mode(plat, true);
+            auto can_resolve_target = [&](uint64_t tgt) -> bool {
+              if (llil->GetLabelForAddress(arch, tgt)) return true;
+              return !existing_ibs.empty() && resolved_thumb_targets.count(tgt) && thumb_plat &&
+                     view->GetAnalysisFunction(thumb_plat, tgt) != nullptr;
+            };
+
+            bool all_found = !skip_due_to_user_override && !tbl->case_targets.empty();
+            for (size_t idx = 0; all_found && idx < tbl->case_targets.size(); ++idx) {
+              if (!can_resolve_target(tbl->case_targets[idx])) all_found = false;
+            }
+            if (all_found && tbl->default_target && !can_resolve_target(*tbl->default_target)) {
+              all_found = false;
+            }
+
             if (all_found) {
-              const uint32_t idx_reg_id = REG_R0 + tbl->index_reg;
-              BNLowLevelILLabel* def_lbl =
-                  tbl->default_target ? llil->GetLabelForAddress(arch, *tbl->default_target) : nullptr;
-              if (def_lbl) {
-                // Prevent fallthrough from a non-terminating final instruction into appended JumpTo blocks.
+              auto ensure_trampoline_guard = [&]() {
                 if (!appended_trampoline && !last_was_terminator && i + 1 < count) {
                   llil->AddInstruction(llil->Undefined());
                 }
                 appended_trampoline = true;
-                LowLevelILLabel sw_lbl;
+              };
+              std::unordered_map<uint64_t, BNLowLevelILLabel*> tailcall_labels;
+              auto resolve_label = [&](uint64_t tgt) -> BNLowLevelILLabel* {
+                if (BNLowLevelILLabel* lbl = llil->GetLabelForAddress(arch, tgt)) return lbl;
+                auto it = tailcall_labels.find(tgt);
+                if (it != tailcall_labels.end()) return it->second;
+                ensure_trampoline_guard();
+                trampoline_labels.emplace_back();
+                LowLevelILLabel& tc_lbl = trampoline_labels.back();
+                llil->MarkLabel(tc_lbl);
+                llil->AddInstruction(llil->TailCall(llil->ConstPointer(4, tgt)));
+                tailcall_labels[tgt] = &tc_lbl;
+                return &tc_lbl;
+              };
+
+              std::map<uint64_t, BNLowLevelILLabel*> case_labels;
+              for (size_t idx = 0; idx < tbl->case_targets.size(); ++idx) {
+                case_labels[idx] = resolve_label(tbl->case_targets[idx]);
+              }
+              const uint32_t idx_reg_id = REG_R0 + tbl->index_reg;
+              BNLowLevelILLabel* def_lbl =
+                  tbl->default_target ? resolve_label(*tbl->default_target) : nullptr;
+              if (def_lbl) {
+                ensure_trampoline_guard();
+                trampoline_labels.emplace_back();
+                LowLevelILLabel& sw_lbl = trampoline_labels.back();
                 llil->MarkLabel(sw_lbl);
                 llil->AddInstruction(llil->JumpTo(llil->Register(4, idx_reg_id), case_labels));
                 const ExprId cond = llil->CompareUnsignedGreaterEqual(
@@ -246,14 +321,15 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
                 llil->ReplaceExpr(instr.exprIndex, llil->JumpTo(llil->Register(4, idx_reg_id), case_labels));
               }
               changed = true;
-              continue;
             }
+            if (skip_next_synth_jump) ++i;
+            continue;
           }
         }
       }
 
       // 3b. Live-byte `_call_via_r0..r12` -> `call(rN)` / `tailcall(rN)`.
-      if (auto reg = match_call_via(view, target, target_thumb, cached_lctx ? &*cached_lctx : nullptr)) {
+      if (auto reg = match_call_via(view, target, target_thumb, cached_lctx ? cached_lctx.get() : nullptr)) {
         if (instr.operation == LLIL_JUMP) {
           llil->ReplaceExpr(instr.exprIndex, llil->TailCall(llil->Register(4, REG_R0 + *reg)));
         } else {
@@ -269,7 +345,7 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
         if (view->IsOffsetExecutable(resolved->target)) {
           if (auto target_plat = platform_for_mode(plat, resolved->target_thumb)) {
             if (!view->GetAnalysisFunction(target_plat, resolved->target)) {
-              view->AddFunctionForAnalysis(target_plat, resolved->target);
+              view->AddFunctionForAnalysis(target_plat, resolved->target, true);
             }
           }
         }
@@ -288,7 +364,7 @@ void run_lifted_rewrites(Ref<AnalysisContext> ctx) {
       if (auto resolved = resolve_aarch64_plt_veneer(view, target, true)) {
         llil->ReplaceExpr(dest.exprIndex, llil->ConstPointer(8, *resolved));
         if (view->IsOffsetExecutable(*resolved) && !view->GetAnalysisFunction(plat, *resolved)) {
-          view->AddFunctionForAnalysis(plat, *resolved);
+          view->AddFunctionForAnalysis(plat, *resolved, true);
         }
         changed = true;
         continue;

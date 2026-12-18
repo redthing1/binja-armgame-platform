@@ -1,5 +1,5 @@
 #include "abi/aapcs_common.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "test_harness.hpp"
 #include "util.hpp"
 #include "test_helpers.hpp"
@@ -560,8 +560,12 @@ TEST_CASE("AAPCS64/HFA NamedTypeReference width=0 resolution, Armv7Vfp HFA, and 
   auto f64 = Type::FloatType(8);
   auto f16 = Type::FloatType(2);
   auto u64 = Type::IntegerType(8, false);
+  auto make_ntr = [](BNNamedTypeReferenceClass cls, const std::string& id, const std::string& name) {
+    Ref<NamedTypeReference> ntr = new NamedTypeReference(cls, id, QualifiedName(name));
+    return Type::NamedType(ntr);
+  };
   v64->DefineType("t.f32", QualifiedName("MyF32"), f32);
-  auto ntr_f32 = Type::NamedType(new NamedTypeReference(TypedefNamedTypeClass, "t.f32", QualifiedName("MyF32")));
+  auto ntr_f32 = make_ntr(TypedefNamedTypeClass, "t.f32", "MyF32");
   REQUIRE(ntr_f32->GetWidth() == 0);
 
   // Struct HFA whose members are width=0 NamedTypeReferences (MyF32 x, y, z)
@@ -572,7 +576,7 @@ TEST_CASE("AAPCS64/HFA NamedTypeReference width=0 resolution, Armv7Vfp HFA, and 
   sb_vec3.SetWidth(12);
   auto vec3_ty = Type::StructureType(sb_vec3.Finalize());
   v64->DefineType("t.vec3", QualifiedName("MyVec3"), vec3_ty);
-  auto ntr_vec3 = Type::NamedType(new NamedTypeReference(StructNamedTypeClass, "t.vec3", QualifiedName("MyVec3")));
+  auto ntr_vec3 = make_ntr(StructNamedTypeClass, "t.vec3", "MyVec3");
   REQUIRE(ntr_vec3->GetWidth() == 0);
 
   // Big >16B struct (24B) referenced by width=0 NTR -> MUST return indirectly in x8, NOT x0!
@@ -582,7 +586,7 @@ TEST_CASE("AAPCS64/HFA NamedTypeReference width=0 resolution, Armv7Vfp HFA, and 
   sb_big.AddMemberAtOffset(u64, "c", 16);
   sb_big.SetWidth(24);
   v64->DefineType("t.big24", QualifiedName("Big24"), Type::StructureType(sb_big.Finalize()));
-  auto ntr_big = Type::NamedType(new NamedTypeReference(StructNamedTypeClass, "t.big24", QualifiedName("Big24")));
+  auto ntr_big = make_ntr(StructNamedTypeClass, "t.big24", "Big24");
   REQUIRE(ntr_big->GetWidth() == 0);
 
   // Union HFA with width=0 NTR member + fp16 array HFA
@@ -674,7 +678,7 @@ TEST_CASE("AAPCS64/HFA NamedTypeReference width=0 resolution, Armv7Vfp HFA, and 
     auto swi_cc = gba->GetSystemCallConvention();
     REQUIRE(swi_cc != nullptr);
     v64->DefineType("t.u16", QualifiedName("MyU16"), Type::IntegerType(2, false));
-    auto ntr_u16 = Type::NamedType(new NamedTypeReference(TypedefNamedTypeClass, "t.u16", QualifiedName("MyU16")));
+    auto ntr_u16 = make_ntr(TypedefNamedTypeClass, "t.u16", "MyU16");
     REQUIRE(ntr_u16->GetWidth() == 0);
     StructureBuilder sb_swi;
     sb_swi.AddMemberAtOffset(ntr_u16, "a", 0);
@@ -688,8 +692,7 @@ TEST_CASE("AAPCS64/HFA NamedTypeReference width=0 resolution, Armv7Vfp HFA, and 
 
   // Unresolved width=0 NamedTypeReference must delegate consistently on all 32-bit AAPCS conventions.
   {
-    auto unres =
-        Type::NamedType(new NamedTypeReference(StructNamedTypeClass, "t.missing", QualifiedName("OpaqueStruct")));
+    auto unres = make_ntr(StructNamedTypeClass, "t.missing", "OpaqueStruct");
     REQUIRE(unres->GetWidth() == 0);
     for (const char* pname : {"gba-arm", "ctr-arm11", "nx-aarch32"}) {
       auto p = Platform::GetByName(pname);

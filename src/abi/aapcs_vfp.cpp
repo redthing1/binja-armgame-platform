@@ -3,7 +3,7 @@
 #include <algorithm>
 
 #include "abi/aapcs_common.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "util.hpp"
 
 namespace armgame::abi {

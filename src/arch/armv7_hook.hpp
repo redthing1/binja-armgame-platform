@@ -20,6 +20,7 @@ class Armv7BugfixHook : public BinaryNinja::ArchitectureHook {
 
   std::vector<uint32_t> GetFullWidthRegisters() override;
   std::vector<uint32_t> GetAllRegisters() override;
+  std::vector<uint32_t> GetSystemRegisters() override;
   BNRegisterInfo GetRegisterInfo(uint32_t reg) override;
 
   std::vector<uint32_t> GetAllIntrinsics() override;

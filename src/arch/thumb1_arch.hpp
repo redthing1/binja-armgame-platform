@@ -51,6 +51,7 @@ class Thumb1Architecture : public BinaryNinja::Architecture {
 
   std::vector<uint32_t> GetFullWidthRegisters() override;
   std::vector<uint32_t> GetAllRegisters() override;
+  std::vector<uint32_t> GetSystemRegisters() override;
   BNRegisterInfo GetRegisterInfo(uint32_t reg) override;
 
   bool GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
@@ -75,5 +76,13 @@ class Thumb1Architecture : public BinaryNinja::Architecture {
   bool InvertBranch(uint8_t* data, uint64_t addr, size_t len) override;
   bool SkipAndReturnValue(uint8_t* data, uint64_t addr, size_t len, uint64_t value) override;
 };
+
+// Delegates basic-block discovery to Binary Ninja's stock DefaultAnalyzeBasicBlocks while
+// converting validated Thumb-1 switch-helper calls (`__ARM_common_switch*` / `__gnu_thumb1_case_*`)
+// into UnresolvedBranch so stock discovery stops cleanly before inline jump tables and expands
+// case targets natively once `analysis.armgame.inlineSwitches` sets auto indirect branches.
+void analyze_basic_blocks_with_thumb1_switches(BinaryNinja::Function* function,
+                                               BinaryNinja::BasicBlockAnalysisContext& context,
+                                               Thumb1Architecture* thumb_arch);
 
 } // namespace armgame

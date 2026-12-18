@@ -95,6 +95,7 @@ void clear_auto_ipc_tags(Function* fn) {
 
 void add_ipc_tag(BinaryView* view, Function* fn, Architecture* arch, uint64_t addr,
                  const std::string& text) {
+  if (!view || !fn || !arch) return;
   if (!view->GetTagType("IPC")) {
     view->AddTagType(new TagType(view, "IPC", "I"));
   }
@@ -135,13 +136,17 @@ bool decompose_ptr_offset(const MediumLevelILInstruction& expr, Variable& base, 
     const auto r = expr.GetRightExpr();
     if (l.operation == MLIL_VAR && r.operation == MLIL_CONST) {
       base = l.GetSourceVariable();
-      off = (expr.operation == MLIL_ADD) ? r.GetConstant() : -r.GetConstant();
+      const uint64_t rhs = static_cast<uint64_t>(r.GetConstant());
+      const uint64_t delta = (expr.operation == MLIL_ADD) ? rhs : (0ULL - rhs);
+      off = static_cast<int64_t>(delta);
       return true;
     }
     // Nested `(base + off1) + off2`
     int64_t inner = 0;
     if (r.operation == MLIL_CONST && decompose_ptr_offset(l, base, inner)) {
-      off = inner + ((expr.operation == MLIL_ADD) ? r.GetConstant() : -r.GetConstant());
+      const uint64_t rhs = static_cast<uint64_t>(r.GetConstant());
+      const uint64_t delta = (expr.operation == MLIL_ADD) ? rhs : (0ULL - rhs);
+      off = static_cast<int64_t>(static_cast<uint64_t>(inner) + delta);
       return true;
     }
   }
@@ -177,7 +182,8 @@ bool extract_store(const MediumLevelILInstruction& ins, Variable& base, int64_t&
     src_out = ins.GetSourceExpr<MLIL_STORE_STRUCT>();
     int64_t inner_off = 0;
     if (!decompose_ptr_offset(ins.GetDestExpr<MLIL_STORE_STRUCT>(), base, inner_off)) return false;
-    off = inner_off + ins.GetOffset<MLIL_STORE_STRUCT>();
+    off = static_cast<int64_t>(static_cast<uint64_t>(inner_off) +
+                               static_cast<uint64_t>(ins.GetOffset<MLIL_STORE_STRUCT>()));
     return true;
   }
   return false;
@@ -233,7 +239,7 @@ enum class CtrPtrRole : uint8_t { None, Tls, CmdBuf };
 void update_ctr_ptr_roles(Architecture* arch, const MediumLevelILInstruction& ins,
                           std::map<Variable, CtrPtrRole>& roles) {
   if (ins.operation == MLIL_INTRINSIC) {
-    if (arch->GetIntrinsicName(ins.GetIntrinsic()) == "__ctr_get_tls") {
+    if (arch && arch->GetIntrinsicName(ins.GetIntrinsic()) == "__ctr_get_tls") {
       for (const auto& v : ins.GetOutputVariables()) roles[v] = CtrPtrRole::Tls;
     }
     return;
@@ -294,7 +300,8 @@ bool is_ctr_cmdbuf_load(const std::map<Variable, CtrPtrRole>& roles,
     Variable lbase;
     int64_t inner_off = 0;
     if (decompose_ptr_offset(expr.GetSourceExpr<MLIL_LOAD_STRUCT>(), lbase, inner_off)) {
-      const int64_t total_off = inner_off + expr.GetOffset<MLIL_LOAD_STRUCT>();
+      const int64_t total_off = static_cast<int64_t>(
+          static_cast<uint64_t>(inner_off) + static_cast<uint64_t>(expr.GetOffset<MLIL_LOAD_STRUCT>()));
       return is_ctr_cmdbuf_slot(roles, lbase, total_off, false, 0, slot_byte_off);
     }
   }
@@ -369,7 +376,7 @@ void collect_ctr_service_handles(BinaryView* view, const std::vector<Ref<Functio
     const size_t n = mlil->GetInstructionCount();
     for (size_t i = 0; i < n; ++i) {
       const auto ins = mlil->GetInstruction(i);
-      Architecture* arch = arches.at(ins.address);
+      Ref<Architecture> arch = arches.at(ins.address);
       update_ctr_ptr_roles(arch, ins, roles);
 
       // Direct `svcConnectToPort(&g_srvHandle, "srv:")` or `srvGetServiceHandle(&g_handle, "gsp::Gpu")`
@@ -571,7 +578,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
 
   struct PendingHeader {
     uint64_t addr = 0;
-    Architecture* arch = nullptr;
+    Ref<Architecture> arch;
     uint32_t hdr = 0;
     size_t idx = 0;
   };
@@ -581,7 +588,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
   const size_t n = mlil->GetInstructionCount();
   for (size_t i = 0; i < n; ++i) {
     const auto ins = mlil->GetInstruction(i);
-    Architecture* arch = arches.at(ins.address);
+    Ref<Architecture> arch = arches.at(ins.address);
     update_ctr_ptr_roles(arch, ins, roles);
 
     // Track variables loaded from known global service handles (`r0 = *g_ctr_srv_gsp_Gpu`).
@@ -676,7 +683,7 @@ void annotate_ctr_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunc
       oss << "CTR IPC 0x" << std::hex << std::setw(4) << std::setfill('0') << cmd_id << std::dec
           << " (" << norm << ", " << trans << ")";
     }
-    add_ipc_tag(view, fn, h.arch ? h.arch : fn_arch.GetPtr(), h.addr, oss.str());
+    add_ipc_tag(view, fn, h.arch ? h.arch : fn_arch, h.addr, oss.str());
   }
 }
 
@@ -690,8 +697,8 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
   auto plat = fn->GetPlatform();
   const FunctionArchLookup arches(fn);
   const bool nx64 = is_nx64_platform(plat);
-  auto arch_at = [&](uint64_t addr) -> Architecture* {
-    return nx64 ? fn_arch.GetPtr() : arches.at(addr);
+  auto arch_at = [&](uint64_t addr) -> Ref<Architecture> {
+    return nx64 ? fn_arch : arches.at(addr);
   };
 
   struct ConstStore {
@@ -722,10 +729,10 @@ void annotate_nx_function(BinaryView* view, Function* fn, Ref<MediumLevelILFunct
   const size_t n = mlil->GetInstructionCount();
   for (size_t i = 0; i < n; ++i) {
     const auto ins = mlil->GetInstruction(i);
-    Architecture* arch = arch_at(ins.address);
+    Ref<Architecture> arch = arch_at(ins.address);
 
     // Track `__nx_get_tls` / `__nx32_get_tls` for FW 12+ TIPC detection.
-    if (ins.operation == MLIL_INTRINSIC) {
+    if (arch && ins.operation == MLIL_INTRINSIC) {
       const std::string iname = arch->GetIntrinsicName(ins.GetIntrinsic());
       if (iname == "__nx_get_tls" || iname == "__nx32_get_tls") {
         for (const auto& v : ins.GetOutputVariables()) tls_vars.insert(v);
@@ -901,7 +908,8 @@ bool raw_function_may_use_ipc(BinaryView* view, Function* fn, bool is_ctr, bool 
 
   for (const auto& bb : fn->GetBasicBlocks()) {
     if (!bb || bb->GetLength() == 0) continue;
-    Architecture* bb_arch = bb->GetArchitecture() ? bb->GetArchitecture().GetPtr() : fn_arch.GetPtr();
+    Ref<Architecture> bb_arch = bb->GetArchitecture();
+    if (!bb_arch) bb_arch = fn_arch;
     const bool is_thumb = !is_nx64 && bb_arch->GetName().find("thumb") != std::string::npos;
     DataBuffer buf = view->ReadBuffer(bb->GetStart(), static_cast<size_t>(bb->GetLength()));
     const auto* p = static_cast<const uint8_t*>(buf.GetData());
@@ -976,7 +984,7 @@ bool raw_function_may_use_ipc(BinaryView* view, Function* fn, bool is_ctr, bool 
   return false;
 }
 
-bool load_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count,
+bool load_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count, uint64_t func_hash,
                     std::set<uint64_t>& out_tagged_addrs,
                     std::unordered_map<uint64_t, std::string>& out_ctr_handles) {
   auto md = view->QueryMetadata(kIpcAnnotatedKey);
@@ -984,12 +992,17 @@ bool load_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count,
   auto kv = md->GetKeyValueStore();
   auto gIt = kv.find("generation");
   auto cIt = kv.find("func_count");
+  auto hHashIt = kv.find("func_hash");
   if (gIt == kv.end() || !gIt->second || !gIt->second->IsUnsignedInteger() ||
       gIt->second->GetUnsignedInteger() != gen) {
     return false;
   }
   if (cIt == kv.end() || !cIt->second || !cIt->second->IsUnsignedInteger() ||
       cIt->second->GetUnsignedInteger() != func_count) {
+    return false;
+  }
+  if (hHashIt == kv.end() || !hHashIt->second || !hHashIt->second->IsUnsignedInteger() ||
+      hHashIt->second->GetUnsignedInteger() != func_hash) {
     return false;
   }
   if (func_count == 0) return false;
@@ -1009,12 +1022,13 @@ bool load_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count,
   return true;
 }
 
-void store_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count,
+void store_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count, uint64_t func_hash,
                      const std::set<uint64_t>& tagged_addrs,
                      const std::unordered_map<uint64_t, std::string>& ctr_handles) {
   std::map<std::string, Ref<Metadata>> kv;
   kv["generation"] = new Metadata(gen);
   kv["func_count"] = new Metadata(func_count);
+  kv["func_hash"] = new Metadata(func_hash);
   std::vector<Ref<Metadata>> tarr;
   tarr.reserve(tagged_addrs.size());
   for (uint64_t a : tagged_addrs) tarr.push_back(new Metadata(a));
@@ -1030,6 +1044,7 @@ void store_ipc_cache(BinaryView* view, uint64_t gen, uint64_t func_count,
 }
 
 void run_ipc_annotate(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto view = ctx->GetBinaryView();
   if (!view) return;
   auto plat = view->GetDefaultPlatform();
@@ -1040,9 +1055,10 @@ void run_ipc_annotate(Ref<AnalysisContext> ctx) {
   const uint64_t gen = ensure_context_generation(view);
   const auto funcs = view->GetAnalysisFunctionList();
   const uint64_t func_count = static_cast<uint64_t>(funcs.size());
+  const uint64_t func_hash = hash_function_starts(funcs);
   std::set<uint64_t> cached_tagged_addrs;
   std::unordered_map<uint64_t, std::string> ctr_handles;
-  const bool cache_valid = load_ipc_cache(view, gen, func_count, cached_tagged_addrs, ctr_handles);
+  const bool cache_valid = load_ipc_cache(view, gen, func_count, func_hash, cached_tagged_addrs, ctr_handles);
 
   std::set<uint64_t> send_sync_helpers;
   if (is_ctr) {
@@ -1172,7 +1188,7 @@ void run_ipc_annotate(Ref<AnalysisContext> ctx) {
     if (has_auto_ipc_tag(fn)) tagged_addrs.insert(fn->GetStart());
   }
 
-  store_ipc_cache(view, gen, func_count, tagged_addrs, ctr_handles);
+  store_ipc_cache(view, gen, func_count, func_hash, tagged_addrs, ctr_handles);
 }
 
 } // namespace

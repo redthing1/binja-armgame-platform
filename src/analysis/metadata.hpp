@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -63,30 +65,42 @@ uint64_t get_context_generation(BinaryNinja::BinaryView* view);
 uint64_t ensure_context_generation(BinaryNinja::BinaryView* view);
 uint64_t bump_context_generation(BinaryNinja::BinaryView* view);
 
+// Deterministic order-independent hash of function start addresses for incremental cache keys.
+uint64_t hash_function_starts(const std::vector<BinaryNinja::Ref<BinaryNinja::Function>>& funcs);
+
+using SwitchHelperMap = std::unordered_map<uint64_t, SwitchHelperInfo>;
+
 std::optional<LoaderContext> load_loader_context(BinaryNinja::BinaryView* view);
+// Cached per-(view, FileMetadata session) read of armgame.context (nullptr if absent/invalid).
+std::shared_ptr<const LoaderContext> get_loader_context(BinaryNinja::BinaryView* view);
+
+// Cached per-(view, FileMetadata session) merged map of current-generation detected + loader switch helpers.
+std::shared_ptr<const SwitchHelperMap> get_switch_helper_map(BinaryNinja::BinaryView* view);
 
 // Reads valid current-generation detected helpers merged with loader known_helpers.
 std::vector<SwitchHelperInfo> load_switch_helpers(BinaryNinja::BinaryView* view);
 void store_switch_helpers(BinaryNinja::BinaryView* view, uint64_t generation,
                           const std::vector<SwitchHelperInfo>& helpers);
+void invalidate_metadata_cache(BinaryNinja::BinaryView* view);
 
 // Fast per-function lookup of block architecture (handles mixed ARM/Thumb functions).
 class FunctionArchLookup {
  public:
   explicit FunctionArchLookup(BinaryNinja::Function* fn);
-  BinaryNinja::Architecture* at(uint64_t addr) const;
+  BinaryNinja::Ref<BinaryNinja::Architecture> at(uint64_t addr) const;
 
  private:
   struct Range {
     uint64_t start = 0;
     uint64_t end = 0;
+    uint64_t max_end = 0;
     BinaryNinja::Ref<BinaryNinja::Architecture> arch;
   };
   BinaryNinja::Ref<BinaryNinja::Architecture> m_default;
   std::vector<Range> m_ranges;
 };
 
-BinaryNinja::Architecture* arch_for_function_address(BinaryNinja::Function* fn, uint64_t addr);
+BinaryNinja::Ref<BinaryNinja::Architecture> arch_for_function_address(BinaryNinja::Function* fn, uint64_t addr);
 
 // Idempotently attaches byte-edit invalidation notification to an armgame view.
 void ensure_edit_notification(BinaryNinja::BinaryView* view);

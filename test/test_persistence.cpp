@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -148,6 +149,106 @@ TEST_CASE("live byte edits increment armgame.context_generation and reanalyze ve
   sview->UpdateAnalysisAndWait();
   CHECK_MSG(has_helper(armgame::analysis::load_switch_helpers(sview), base),
             "expected __gnu_thumb1_case_uqi preserved after live byte edit");
+}
+
+TEST_CASE("BNDB reopen translates apsr_g and SYSCALLS custom register params without arch-id errors") {
+  class TranslationErrorCapture final : public LogListener {
+   public:
+    std::mutex mu;
+    std::vector<std::string> errors;
+
+    void LogMessage(size_t, BNLogLevel level, const std::string& msg, const std::string&, size_t) override {
+      if (level >= ErrorLog &&
+          (msg.find("Failed to translate saved") != std::string::npos ||
+           msg.find("Unable to restore arch id mappings") != std::string::npos)) {
+        std::lock_guard<std::mutex> lock(mu);
+        errors.push_back(msg);
+      }
+    }
+    BNLogLevel GetLogLevel() override { return ErrorLog; }
+  };
+
+  struct Case {
+    const char* name;
+    const char* arch;
+    const char* plat;
+    uint64_t base;
+    std::vector<uint8_t> code;
+    const char* expect_sub;
+  };
+
+  std::vector<uint8_t> arm_code;
+  // ARM: uadd8 r0, r1, r2 ; sel r0, r0, r3 ; svc #0x01 (svcControlMemory: r0..r4 custom locs) ; bx lr
+  put32(arm_code, 0, {0xE6510F92U, 0xE6800FB3U, 0xEF000001U, 0xE12FFF1EU});
+  std::vector<uint8_t> t2_code;
+  // Thumb-2: uadd8 r0, r1, r2 ; sel r0, r0, r3 ; svc #0x01 ; bx lr
+  put16(t2_code, 0, {0xFA81U, 0xF042U, 0xFAA0U, 0xF083U, 0xDF01U, 0x4770U});
+  std::vector<uint8_t> nx64_code;
+  // AArch64: svc #0x01 (svcSetHeapSize: x0..x1 custom locs) ; ret
+  put32(nx64_code, 0, {0xD4000021U, 0xD65F03C0U});
+
+  const std::vector<Case> cases = {
+      {"ctr_arm11", "arm-v6k-vfpv2", "ctr-arm11", 0x00100000ULL, arm_code, "__sel"},
+      {"nx_arm32", "armv7", "nx-aarch32", 0x00100000ULL, arm_code, "__sel"},
+      {"nx_thumb2", "thumb2", "nx-aarch32-thumb", 0x00100000ULL, t2_code, "__sel"},
+      {"nx_arm64", "aarch64", "nx-aarch64", 0x7100000000ULL, nx64_code, "svcSetHeapSize"},
+  };
+
+  TranslationErrorCapture capture;
+  struct ScopedListener {
+    LogListener* listener;
+    explicit ScopedListener(LogListener* l) : listener(l) { LogListener::RegisterLogListener(listener); }
+    ~ScopedListener() { LogListener::UnregisterLogListener(listener); }
+  } scoped_capture(&capture);
+
+  struct ScopedTempFile {
+    std::filesystem::path path;
+    ~ScopedTempFile() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  };
+
+  for (const auto& c : cases) {
+    auto plat = Platform::GetByName(c.plat);
+    REQUIRE(plat != nullptr);
+
+    ScopedTempFile tmp{std::filesystem::temp_directory_path() / (std::string("armgame_apsrg_") + c.name + ".bndb")};
+    std::error_code ec;
+    std::filesystem::remove(tmp.path, ec);
+
+    {
+      DataBuffer buf(c.code.data(), c.code.size());
+      const std::string opts = std::string(R"({"loader.architecture":")") + c.arch + R"(","loader.platform":")" +
+                               c.plat + R"(","loader.imageBase":)" + std::to_string(c.base) +
+                               R"(,"loader.entryPointOffset":0,"analysis.linearSweep.autorun":false,"analysis.pointerSweep.autorun":false})";
+      auto view = Load(buf, false, opts);
+      REQUIRE(view != nullptr);
+      view->AddFunctionForAnalysis(plat, c.base);
+      view->UpdateAnalysisAndWait();
+      auto fn = view->GetAnalysisFunction(plat, c.base);
+      REQUIRE(fn != nullptr);
+      const std::string before = dump_hlil(fn);
+      CHECK_MSG(before.find(c.expect_sub) != std::string::npos, c.name << " before:\n" << before);
+      REQUIRE(view->CreateDatabase(tmp.path.string()));
+      view->GetFile()->Close();
+    }
+
+    {
+      auto reopened = Load(tmp.path.string(), true);
+      REQUIRE(reopened != nullptr);
+      reopened->UpdateAnalysisAndWait();
+      auto fn = reopened->GetAnalysisFunction(plat, c.base);
+      REQUIRE(fn != nullptr);
+      const std::string after = dump_hlil(fn);
+      CHECK_MSG(after.find(c.expect_sub) != std::string::npos, c.name << " after:\n" << after);
+      reopened->GetFile()->Close();
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(capture.mu);
+  CHECK_MSG(capture.errors.empty(),
+            "unexpected arch-id translation errors (" << capture.errors.size() << "): " << capture.errors[0]);
 }
 
 } // namespace

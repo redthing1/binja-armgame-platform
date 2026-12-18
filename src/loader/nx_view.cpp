@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -120,18 +121,51 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
 
   const bool reopen = is_bndb_reopen(view);
 
+  auto checked_add = [](uint64_t a, uint64_t b, uint64_t& out) -> bool {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+  };
+  auto checked_align_up = [](uint64_t v, uint64_t align, uint64_t& out) -> bool {
+    if (v > std::numeric_limits<uint64_t>::max() - (align - 1ULL)) return false;
+    out = (v + (align - 1ULL)) & ~(align - 1ULL);
+    return true;
+  };
+
   // Assign page-aligned base addresses for any module with base_addr == 0, then parse MOD0/.dynamic
   // BEFORE advancing `next_va` so MOD0-discovered BSS ranges never overlap the next module.
   uint64_t next_va = is_64bit ? kDefaultNx64Base : kDefaultNx32Base;
   for (auto& m : mods) {
     if (m.base_addr == 0) {
-      m.base_addr = align_up64(next_va, 0x1000ULL);
+      if (!checked_align_up(next_va, 0x1000ULL, m.base_addr)) return false;
     }
     analyze_nx_module_elf(m);
-    const uint64_t mod_end = std::max<uint64_t>(
-        m.base_addr + m.flat.size(),
-        m.base_addr + static_cast<uint64_t>(m.bss.off) + static_cast<uint64_t>(m.bss.size));
-    next_va = std::max(next_va, align_up64(mod_end + 0x1000ULL, 0x1000ULL));
+    uint64_t flat_end = 0;
+    uint64_t text_start = 0, text_end = 0;
+    uint64_t ro_start = 0, ro_end = 0;
+    uint64_t bss_start = 0, bss_end = 0;
+    uint64_t data_start = 0, data_end = 0;
+    if (!checked_add(m.base_addr, m.flat.size(), flat_end) ||
+        !checked_add(m.base_addr, static_cast<uint64_t>(m.text.off), text_start) ||
+        !checked_add(text_start, static_cast<uint64_t>(m.text.size), text_end) ||
+        !checked_add(m.base_addr, static_cast<uint64_t>(m.rodata.off), ro_start) ||
+        !checked_add(ro_start, static_cast<uint64_t>(m.rodata.size), ro_end) ||
+        !checked_add(m.base_addr, static_cast<uint64_t>(m.bss.off), bss_start) ||
+        !checked_add(bss_start, static_cast<uint64_t>(m.bss.size), bss_end) ||
+        !checked_add(m.base_addr, static_cast<uint64_t>(m.data.off), data_start) ||
+        !checked_add(data_start, static_cast<uint64_t>(m.data.size), data_end)) {
+      LogError("Switch loader: module '%s' address range overflows 64-bit address space.", m.name.c_str());
+      return false;
+    }
+    const uint64_t mod_end = std::max<uint64_t>({flat_end, text_end, ro_end, bss_end, data_end});
+    uint64_t padded_end = 0;
+    uint64_t aligned_end = 0;
+    if (!checked_add(mod_end, 0x1000ULL, padded_end) ||
+        !checked_align_up(padded_end, 0x1000ULL, aligned_end)) {
+      LogError("Switch loader: module '%s' end address overflows 64-bit address space.", m.name.c_str());
+      return false;
+    }
+    next_va = std::max(next_va, aligned_end);
   }
 
   // Pick entry point: prefer `main` module if present in multi-NSO bundle, else module 0.
@@ -160,7 +194,13 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
         m.base_addr + static_cast<uint64_t>(m.bss.off) + static_cast<uint64_t>(m.bss.size));
     if (end_va > max_va) max_va = end_va;
   }
-  const uint64_t extern_base = align_up64(max_va + 0x1000ULL, 0x1000ULL);
+  uint64_t extern_padded = 0;
+  uint64_t extern_base = 0;
+  if (!checked_add(max_va, 0x1000ULL, extern_padded) ||
+      !checked_align_up(extern_padded, 0x1000ULL, extern_base)) {
+    LogError("Switch loader: .extern base address overflows 64-bit address space.");
+    return false;
+  }
 
   // Two-pass Horizon rtld linking across all modules in-memory before MemoryMap creation.
   NxLinkResult linked = link_nx_modules(mods, is_64bit, extern_base);
@@ -328,7 +368,7 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
       const bool is_thumb = !is_64bit && ((rva & 1ULL) != 0ULL);
       const uint64_t va = is_64bit ? rva : (rva & ~1ULL);
       if (view->IsOffsetExecutable(va)) {
-        Platform* tp = (is_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+        const Ref<Platform>& tp = (is_thumb && thumb_plat) ? thumb_plat : main_plat;
         view->AddFunctionForAnalysis(tp, va);
       }
     }
@@ -352,7 +392,7 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
           const bool is_thumb = !is_64bit && is_func && ((raw_va & 1ULL) != 0ULL);
           const uint64_t va = is_func ? (raw_va & ~1ULL) : raw_va;
           if (!view->IsValidOffset(va)) continue;
-          Platform* tp = (is_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+          const Ref<Platform>& tp = (is_thumb && thumb_plat) ? thumb_plat : main_plat;
           define_maybe_demangled(view, is_func ? FunctionSymbol : DataSymbol, sym.name, va, tp,
                                  is_func, elf_binding_to_bn(sym.bind), &dcfg);
         }
@@ -362,7 +402,7 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
           const bool is_thumb = !is_64bit && ((raw_va & 1ULL) != 0ULL);
           const uint64_t va = is_64bit ? raw_va : (raw_va & ~1ULL);
           if (view->IsOffsetExecutable(va)) {
-            Platform* tp = (is_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+            const Ref<Platform>& tp = (is_thumb && thumb_plat) ? thumb_plat : main_plat;
             view->AddFunctionForAnalysis(tp, va);
           }
         };
@@ -396,7 +436,7 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
         if (!is_64bit) {
           if (!view->GetAnalysisFunctionsForAddress(fn_va).empty()) continue;
           const bool looks_thumb = exidx_entry_looks_thumb(m, fn_va);
-          Platform* tp = (looks_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+          const Ref<Platform>& tp = (looks_thumb && thumb_plat) ? thumb_plat : main_plat;
           view->AddFunctionForAnalysis(tp, fn_va);
         } else {
           view->AddFunctionForAnalysis(main_plat, fn_va);
@@ -463,13 +503,13 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
       }
       const uint64_t va = is_data ? raw_va : (raw_va & ~1ULL);
       if (!view->IsValidOffset(va)) continue;
-      Platform* tp = (is_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+      const Ref<Platform>& tp = (is_thumb && thumb_plat) ? thumb_plat : main_plat;
       define_maybe_demangled(view, is_data ? DataSymbol : FunctionSymbol, s.name, va, tp, !is_data,
                              NoBinding, &dcfg);
     }
 
     // Entry points: primary entry point plus each additional module's `_start`.
-    Platform* entry_plat = (entry_is_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+    const Ref<Platform>& entry_plat = (entry_is_thumb && thumb_plat) ? thumb_plat : main_plat;
     view->AddEntryPointForAnalysis(entry_plat, out_entry_point);
     if (!view->GetSymbolByAddress(out_entry_point)) {
       view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", out_entry_point));
@@ -479,7 +519,7 @@ bool finalize_nx_view(BinaryView* view, std::vector<NxModuleImage>& mods, bool i
       bool mod_thumb = false;
       const uint64_t m_entry = module_entry_va(mods[mi], is_64bit, mod_thumb);
       if (!view->IsOffsetExecutable(m_entry)) continue;
-      Platform* mp = (mod_thumb && thumb_plat) ? thumb_plat.GetPtr() : main_plat.GetPtr();
+      const Ref<Platform>& mp = (mod_thumb && thumb_plat) ? thumb_plat : main_plat;
       view->AddEntryPointForAnalysis(mp, m_entry);
       if (!view->GetSymbolByAddress(m_entry)) {
         view->DefineAutoSymbol(new Symbol(FunctionSymbol, mods[mi].name + "_start", m_entry));

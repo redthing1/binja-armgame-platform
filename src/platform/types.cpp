@@ -31,6 +31,11 @@ void import_syscalls_types(BinaryView* view, std::initializer_list<const char*> 
   }
 }
 
+Ref<Type> make_named_type(BNNamedTypeReferenceClass cls, const std::string& id, const std::string& name) {
+  Ref<NamedTypeReference> ntr = new NamedTypeReference(cls, id, QualifiedName(name));
+  return Type::NamedType(ntr);
+}
+
 void init_view_state(BinaryView* view) {
   armgame::analysis::ensure_context_generation(view);
 }
@@ -41,8 +46,7 @@ void define_nx_common_ipc_types(BinaryView* view) {
   auto u32 = Type::IntegerType(4, false);
 
   define_if_missing(view, "nx.NxHipcHeader", "NxHipcHeader", u32);
-  auto hdrRef = Type::NamedType(
-      new NamedTypeReference(TypedefNamedTypeClass, "nx.NxHipcHeader", QualifiedName("NxHipcHeader")));
+  auto hdrRef = make_named_type(TypedefNamedTypeClass, "nx.NxHipcHeader", "NxHipcHeader");
 
   StructureBuilder ipcBuf;
   ipcBuf.AddMemberAtOffset(hdrRef, "header", 0x00);
@@ -265,8 +269,7 @@ void define_ctr_types(BinaryView* view) {
   auto u32 = Type::IntegerType(4, false);
 
   define_if_missing(view, "ctr.CtrIpcHeader", "CtrIpcHeader", u32);
-  auto hdrRef = Type::NamedType(
-      new NamedTypeReference(TypedefNamedTypeClass, "ctr.CtrIpcHeader", QualifiedName("CtrIpcHeader")));
+  auto hdrRef = make_named_type(TypedefNamedTypeClass, "ctr.CtrIpcHeader", "CtrIpcHeader");
 
   StructureBuilder cmdBuf;
   cmdBuf.AddMemberAtOffset(hdrRef, "header", 0x00);
@@ -274,8 +277,7 @@ void define_ctr_types(BinaryView* view) {
   cmdBuf.SetWidth(0x100);
   define_if_missing(view, "ctr.CtrIpcCommandBuf", "CtrIpcCommandBuf", Type::StructureType(cmdBuf.Finalize()));
 
-  auto cmdBufRef = Type::NamedType(
-      new NamedTypeReference(StructNamedTypeClass, "ctr.CtrIpcCommandBuf", QualifiedName("CtrIpcCommandBuf")));
+  auto cmdBufRef = make_named_type(StructNamedTypeClass, "ctr.CtrIpcCommandBuf", "CtrIpcCommandBuf");
   StructureBuilder tls;
   tls.AddMemberAtOffset(Type::ArrayType(u32, 0x20), "user_tls", 0x00);
   tls.AddMemberAtOffset(cmdBufRef, "ipc_cmd", 0x80);
@@ -308,8 +310,7 @@ void define_nx64_types(BinaryView* view) {
   auto ptr = Type::PointerType(8, Type::VoidType());
 
   define_nx_common_ipc_types(view);
-  auto ipcBufRef = Type::NamedType(
-      new NamedTypeReference(StructNamedTypeClass, "nx.NxIpcMessageBuf", QualifiedName("NxIpcMessageBuf")));
+  auto ipcBufRef = make_named_type(StructNamedTypeClass, "nx.NxIpcMessageBuf", "NxIpcMessageBuf");
 
   StructureBuilder tlr;
   tlr.AddMemberAtOffset(ipcBufRef, "ipc_msg_buf", 0x00);
@@ -336,8 +337,7 @@ void define_nx32_types(BinaryView* view) {
   auto ptr = Type::PointerType(4, Type::VoidType());
 
   define_nx_common_ipc_types(view);
-  auto ipcBufRef = Type::NamedType(
-      new NamedTypeReference(StructNamedTypeClass, "nx.NxIpcMessageBuf", QualifiedName("NxIpcMessageBuf")));
+  auto ipcBufRef = make_named_type(StructNamedTypeClass, "nx.NxIpcMessageBuf", "NxIpcMessageBuf");
 
   StructureBuilder tlr;
   tlr.AddMemberAtOffset(ipcBufRef, "ipc_msg_buf", 0x00);
@@ -373,6 +373,7 @@ bool register_platform_type_activity(Workflow* moduleWorkflow) {
   auto act = moduleWorkflow->RegisterActivity(
       R"({"name":"analysis.armgame.platformTypes","title":"Define ARM Game Platform Types","role":"action"})",
       [](Ref<AnalysisContext> ctx) {
+        if (!ctx) return;
         auto view = ctx->GetBinaryView();
         define_platform_types_for_view(view);
         if (view && armgame::analysis::is_armgame_platform(view->GetDefaultPlatform())) {

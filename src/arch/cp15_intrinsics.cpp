@@ -1,6 +1,6 @@
 #include "arch/cp15_intrinsics.hpp"
 
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "il.h"
 #include "lowlevelilinstruction.h"
 
@@ -131,8 +131,8 @@ std::vector<Confidence<Ref<Type>>> intrinsic_outputs(uint32_t id) {
   auto u32 = Type::IntegerType(4, false);
   switch (id) {
     case INTRIN_CTR_GET_TLS: {
-      auto ntr = new NamedTypeReference(StructNamedTypeClass, "ctr.CtrThreadLocalRegion",
-                                        QualifiedName("CtrThreadLocalRegion"));
+      Ref<NamedTypeReference> ntr = new NamedTypeReference(StructNamedTypeClass, "ctr.CtrThreadLocalRegion",
+                                                           QualifiedName("CtrThreadLocalRegion"));
       return {Type::PointerType(4, Type::NamedType(ntr))};
     }
     case INTRIN_ARM11_MPIDR:

@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <set>
+#include <unordered_set>
+
 #include "arch/arm32_arch.hpp"
 #include "arch/isa_filter.hpp"
 #include "arch/thumb1_arch.hpp"
@@ -190,4 +194,83 @@ TEST_CASE("ARMv4T LDR PC does not toggle Thumb mode while BX does") {
   CHECK(decodes_info(v6, u32_bytes(0xE320F000U)));  // valid NOP
   CHECK(!decodes_info(v6, u32_bytes(0xE320F100U))); // non-zero bits[11:8]
   CHECK(!decodes_info(v6, u32_bytes(0xE3200000U))); // bits[15:12] != 0xF
+}
+
+TEST_CASE("armgame and hooked architectures satisfy register-table invariants and apsr_g system reg semantics") {
+  const char* arm32_arches[] = {"arm-v4t", "thumb-v4t",     "arm-v5te", "thumb-v5te",
+                                "arm-v6k-vfpv2", "thumb-v6k-vfpv2", "armv7", "thumb2"};
+  for (const char* name : arm32_arches) {
+    auto arch = Architecture::GetByName(name);
+    REQUIRE(arch != nullptr);
+
+    const auto all_vec = arch->GetAllRegisters();
+    const auto fw_vec = arch->GetFullWidthRegisters();
+    const auto sys_vec = arch->GetSystemRegisters();
+    const std::unordered_set<uint32_t> all_set(all_vec.begin(), all_vec.end());
+    const std::unordered_set<uint32_t> fw_set(fw_vec.begin(), fw_vec.end());
+    const std::unordered_set<uint32_t> sys_set(sys_vec.begin(), sys_vec.end());
+    CHECK_MSG(all_set.size() == all_vec.size(), name << ": duplicate IDs in GetAllRegisters()");
+    CHECK_MSG(fw_set.size() == fw_vec.size(), name << ": duplicate IDs in GetFullWidthRegisters()");
+    CHECK_MSG(sys_set.size() == sys_vec.size(), name << ": duplicate IDs in GetSystemRegisters()");
+
+    // Every full-width and system register must be in GetAllRegisters().
+    for (uint32_t r : fw_vec) {
+      CHECK_MSG(all_set.count(r) == 1U, name << ": full-width reg " << r << " missing from GetAllRegisters()");
+    }
+    for (uint32_t r : sys_vec) {
+      CHECK_MSG(all_set.count(r) == 1U, name << ": system reg " << r << " missing from GetAllRegisters()");
+    }
+
+    // Every register in GetAllRegisters() must have a unique name, reverse-map via GetRegisterByName,
+    // and reference a fullWidthRegister that is in GetFullWidthRegisters().
+    std::set<std::string> seen_names;
+    for (uint32_t r : all_vec) {
+      const std::string rname = arch->GetRegisterName(r);
+      CHECK_MSG(!rname.empty() && rname != "unknown", name << ": bad reg name for id " << r);
+      CHECK_MSG(seen_names.insert(rname).second, name << ": duplicate reg name " << rname);
+      CHECK_MSG(arch->GetRegisterByName(rname) == r,
+                name << ": GetRegisterByName(" << rname << ")=" << arch->GetRegisterByName(rname) << " != " << r);
+      const BNRegisterInfo info = arch->GetRegisterInfo(r);
+      CHECK_MSG(info.size > 0, name << ": zero size for reg " << rname);
+      CHECK_MSG(fw_set.count(info.fullWidthRegister) == 1U,
+                name << ": fullWidthRegister " << info.fullWidthRegister << " for " << rname
+                     << " missing from GetFullWidthRegisters()");
+    }
+
+    // apsr_g (ID 130) must be registered as a full-width system register everywhere so BNDB reopen
+    // translates (1, 130) cleanly and `sel` never invents a bogus `@ apsr_g` parameter.
+    const uint32_t apsr_g = arch->GetRegisterByName("apsr_g");
+    CHECK_MSG(apsr_g != BN_INVALID_REGISTER, name << ": apsr_g missing from GetRegisterByName");
+    CHECK_MSG(all_set.count(apsr_g) == 1U, name << ": apsr_g missing from GetAllRegisters");
+    CHECK_MSG(fw_set.count(apsr_g) == 1U, name << ": apsr_g missing from GetFullWidthRegisters");
+    CHECK_MSG(sys_set.count(apsr_g) == 1U, name << ": apsr_g missing from GetSystemRegisters");
+  }
+
+  // Aarch64TlsHook must expose `syscall_info` in GetFullWidthRegisters().
+  auto a64 = Architecture::GetByName("aarch64");
+  REQUIRE(a64 != nullptr);
+  const uint32_t a64_sys = a64->GetRegisterByName("syscall_info");
+  CHECK(a64_sys != BN_INVALID_REGISTER);
+  const auto a64_fw = a64->GetFullWidthRegisters();
+  CHECK_MSG(std::find(a64_fw.begin(), a64_fw.end(), a64_sys) != a64_fw.end(),
+            "aarch64 syscall_info must be in GetFullWidthRegisters()");
+
+  // Standalone `sel r0, r1, r2; bx lr` must NOT fabricate an `apsr_g` parameter on ctr-arm11, nx-aarch32, or nx-aarch32-thumb.
+  for (const char* pname : {"ctr-arm11", "nx-aarch32", "nx-aarch32-thumb"}) {
+    auto plat = Platform::GetByName(pname);
+    REQUIRE(plat != nullptr);
+    std::vector<uint8_t> code;
+    if (std::string(pname) == "nx-aarch32-thumb") {
+      put16(code, 0, {0xFAA1U, 0xF082U /* sel r0, r1, r2 */, 0x4770U /* bx lr */});
+    } else {
+      put32(code, 0, {0xE6810FB2U /* sel r0, r1, r2 */, 0xE12FFF1EU /* bx lr */});
+    }
+    auto view = make_view(plat, 0x00100000ULL, code);
+    view->AddFunctionForAnalysis(plat, 0x00100000ULL);
+    view->UpdateAnalysisAndWait();
+    auto fn = view->GetAnalysisFunction(plat, 0x00100000ULL);
+    REQUIRE(fn != nullptr);
+    const std::string sig = fn->GetType()->GetString();
+    CHECK_MSG(sig.find("apsr_g") == std::string::npos, pname << " leaked apsr_g param: " << sig);
+  }
 }

@@ -17,7 +17,7 @@ Ref<Type> resolve_syscall_func_type(const HighLevelILInstruction& expr) {
   auto plat = fn->GetPlatform();
   if (!view || !plat) return nullptr;
 
-  Architecture* arch = analysis::arch_for_function_address(fn, expr.address);
+  Ref<Architecture> arch = analysis::arch_for_function_address(fn, expr.address);
 
   uint32_t sc_id = 0xFFFFFFFFU;
   if (analysis::is_nx64_platform(plat)) {

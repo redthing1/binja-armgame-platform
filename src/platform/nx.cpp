@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "platform/clang_target.hpp"
 #include "platform/types.hpp"
 
@@ -127,10 +127,11 @@ void register_nx64_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
                              ValueLocation(Variable::Register(arch->GetRegisterByName(rname))));
   };
 
+  auto sys_cc = plat->GetSystemCallConvention();
   auto add = [&](uint32_t id, const char* name, Ref<Type> ret,
                  std::initializer_list<FunctionParameter> params, bool noreturn = false) {
     std::vector<FunctionParameter> pvec(params);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, pvec);
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), sys_cc, pvec);
     // arch_arm64 encodes `svc #imm` into FAKEREG_SYSCALL_INFO as `0x40000000 | imm`.
     tb.SetSystemCall(true, 0x40000000U | id);
     if (noreturn) tb.SetFunctionCanReturn(false);
@@ -393,10 +394,11 @@ void register_nx32_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
                              }));
   };
 
+  auto sys_cc = plat->GetSystemCallConvention();
   auto add = [&](uint32_t id, const char* name, Ref<Type> ret,
                  std::initializer_list<FunctionParameter> params, bool noreturn = false) {
     std::vector<FunctionParameter> pvec(params);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, pvec);
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), sys_cc, pvec);
     tb.SetSystemCall(true, id);
     if (noreturn) tb.SetFunctionCanReturn(false);
     tl->AddNamedObject(QualifiedName(name), tb.Finalize());
@@ -605,7 +607,7 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
   auto arm64Cc = arm64->GetCallingConventionByName("aapcs64");
   if (!arm64Cc) arm64Cc = arm64->GetDefaultCallingConvention();
   auto arm64Svc = arm64->GetCallingConventionByName("nx-svc64");
-  auto* nx64 = new Nx64Platform(arm64, "nx-aarch64");
+  Ref<Platform> nx64 = new Nx64Platform(arm64, "nx-aarch64");
   if (arm64Cc) {
     nx64->RegisterDefaultCallingConvention(arm64Cc);
     nx64->RegisterCdeclCallingConvention(arm64Cc);
@@ -623,7 +625,7 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
   auto arm32Svc = arm32->GetCallingConventionByName("nx-svc32");
   auto thumb32Svc = thumb32->GetCallingConventionByName("nx-svc32");
 
-  auto* nx32 = new Nx32Platform(arm32, "nx-aarch32");
+  Ref<Platform> nx32 = new Nx32Platform(arm32, "nx-aarch32");
   if (arm32Cc) {
     nx32->RegisterDefaultCallingConvention(arm32Cc);
     nx32->RegisterCdeclCallingConvention(arm32Cc);
@@ -632,7 +634,7 @@ void register_nx_platforms(Ref<Architecture> arm64, Ref<Architecture> arm32, Ref
   nx32->SetSystemCallConvention(arm32Svc);
   Platform::Register("nx", nx32);
 
-  auto* nx32Thumb = new Nx32Platform(thumb32, "nx-aarch32-thumb");
+  Ref<Platform> nx32Thumb = new Nx32Platform(thumb32, "nx-aarch32-thumb");
   if (thumb32Cc) {
     nx32Thumb->RegisterDefaultCallingConvention(thumb32Cc);
     nx32Thumb->RegisterCdeclCallingConvention(thumb32Cc);

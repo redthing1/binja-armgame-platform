@@ -27,7 +27,8 @@ Ref<Type> make_extern_padding_struct(uint64_t slot_size, size_t ptr_size) {
     sb.AddMemberAtOffset(pvoid, "slot_" + std::to_string(i), i * ptr_size);
   }
   sb.SetWidth(static_cast<uint64_t>(slot_size));
-  return Type::StructureType(sb.Finalize());
+  auto strct = sb.Finalize();
+  return Type::StructureType(strct);
 }
 
 } // namespace
@@ -118,7 +119,7 @@ DemangledSymbol define_maybe_demangled(BinaryView* view, BNSymbolType sym_type, 
                                        BNSymbolBinding binding, const DemangleSettings* cached_settings) {
   DemangledSymbol out;
   if (!view || raw_name.empty()) return out;
-  Platform* plat = target_plat ? target_plat : view->GetDefaultPlatform().GetPtr();
+  Ref<Platform> plat = target_plat ? Ref<Platform>(target_plat) : view->GetDefaultPlatform();
   const DemangleSettings dcfg = cached_settings ? *cached_settings : DemangleSettings::for_view(view);
 
   std::string short_name = raw_name;
@@ -263,6 +264,7 @@ void store_armgame_context(BinaryView* view, const std::string& console,
     root["irq_vectors"] = new Metadata(irq_arr);
   }
   view->StoreMetadata(armgame::analysis::kContextKey, new Metadata(root), MetadataStorePersistent);
+  armgame::analysis::invalidate_metadata_cache(view);
 }
 
 void add_data_tag_once(BinaryView* view, uint64_t addr, const std::string& type_name,

@@ -180,6 +180,7 @@ void clear_auto_copy_tags(Function* fn) {
 
 void add_copy_tag(BinaryView* view, Function* fn, Architecture* arch, uint64_t addr,
                   const std::string& text) {
+  if (!view || !fn || !arch) return;
   if (!view->GetTagType("IWRAM Copy")) {
     view->AddTagType(new TagType(view, "IWRAM Copy", "C"));
   }
@@ -263,6 +264,7 @@ void store_discover_state(BinaryView* view, uint64_t gen, uint64_t round, bool d
 }
 
 void run_gba_discover(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto view = ctx->GetBinaryView();
   if (!view || !is_gba_platform(view->GetDefaultPlatform())) return;
 
@@ -298,7 +300,9 @@ void run_gba_discover(Ref<AnalysisContext> ctx) {
       }
       return false;
     }
-    if (view->AddFunctionForAnalysis(target_plat, addr)) {
+    // Pass autoDiscovered=false: IRQ handlers and table callbacks lack direct code/data xrefs and
+    // would otherwise be pruned by BN's unreferenced auto-function pass.
+    if (view->AddFunctionForAnalysis(target_plat, addr, false)) {
       ++added_funcs;
       if (auto_name && !view->GetSymbolByAddress(addr)) {
         view->DefineAutoSymbol(new Symbol(FunctionSymbol, auto_name, addr));
@@ -374,11 +378,13 @@ void run_gba_discover(Ref<AnalysisContext> ctx) {
 
 // Stage C: Non-invasive ROM -> IWRAM/EWRAM copy tagging (runs post-update so tags are never wiped).
 void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto view = ctx->GetBinaryView();
   if (!view || !is_gba_platform(view->GetDefaultPlatform())) return;
   const uint64_t gen = ensure_context_generation(view);
   const auto funcs = view->GetAnalysisFunctionList();
   const uint64_t func_count = static_cast<uint64_t>(funcs.size());
+  const uint64_t func_hash = hash_function_starts(funcs);
   bool cache_valid = false;
   std::set<uint64_t> cached_tagged_addrs;
   if (auto md = view->QueryMetadata(kGbaCopiesTaggedKey); md && md->IsKeyValueStore()) {
@@ -386,7 +392,9 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
     if (kv.count("generation") && kv["generation"] && kv["generation"]->IsUnsignedInteger() &&
         kv["generation"]->GetUnsignedInteger() == gen && kv.count("func_count") && kv["func_count"] &&
         kv["func_count"]->IsUnsignedInteger() && kv["func_count"]->GetUnsignedInteger() == func_count &&
-        func_count > 0 && kv.count("tagged_addrs") && kv["tagged_addrs"] && kv["tagged_addrs"]->IsArray()) {
+        kv.count("func_hash") && kv["func_hash"] && kv["func_hash"]->IsUnsignedInteger() &&
+        kv["func_hash"]->GetUnsignedInteger() == func_hash && func_count > 0 && kv.count("tagged_addrs") &&
+        kv["tagged_addrs"] && kv["tagged_addrs"]->IsArray()) {
       cache_valid = true;
       for (const auto& item : kv["tagged_addrs"]->GetArray()) {
         if (item && item->IsUnsignedInteger()) cached_tagged_addrs.insert(item->GetUnsignedInteger());
@@ -417,7 +425,7 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
     auto mlil = fn->GetMediumLevelIL();
     if (!mlil) continue;
     const FunctionArchLookup arches(fn);
-    auto arch_at = [&](uint64_t addr) -> Architecture* { return arches.at(addr); };
+    auto arch_at = [&](uint64_t addr) -> Ref<Architecture> { return arches.at(addr); };
 
     std::optional<uint64_t> dma3_src;
     std::optional<uint64_t> dma3_dst;
@@ -500,7 +508,7 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
         size_t base_idx = 0;
 
         if (ins.operation == MLIL_SYSCALL || ins.operation == MLIL_SYSCALL_UNTYPED) {
-          Architecture* ins_arch = arch_at(ins.address);
+          Ref<Architecture> ins_arch = arch_at(ins.address);
           const bool ins_thumb = ins_arch && ins_arch->GetName().find("thumb") != std::string::npos;
           if (ins_thumb) {
             uint16_t hw = 0;
@@ -561,6 +569,7 @@ void run_gba_tag_copies(Ref<AnalysisContext> ctx) {
     std::map<std::string, Ref<Metadata>> done_kv;
     done_kv["generation"] = new Metadata(gen);
     done_kv["func_count"] = new Metadata(func_count);
+    done_kv["func_hash"] = new Metadata(func_hash);
     std::vector<Ref<Metadata>> tagged_arr;
     tagged_arr.reserve(tagged_addrs.size());
     for (uint64_t a : tagged_addrs) tagged_arr.push_back(new Metadata(a));

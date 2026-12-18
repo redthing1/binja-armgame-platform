@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "platform/clang_target.hpp"
 #include "platform/types.hpp"
 
@@ -105,10 +105,13 @@ void register_ctr_syscalls(Ref<Architecture> arch, Ref<Platform> plat) {
   auto outDebugParam = add_out_struct(
       tl, "CtrSvcDebugParamOut", {{"res", resT, 0}, {"unused", i64, 4}, {"out", u32, 12}}, 16);
 
+  auto sys_cc = plat->GetSystemCallConvention();
   auto add = [&](uint32_t id, const char* name, Ref<Type> ret,
                  std::initializer_list<FunctionParameter> params, bool noreturn = false) {
     std::vector<FunctionParameter> pvec(params);
-    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), nullptr, pvec);
+    // Attach the arch-bound syscall calling convention so BNDB deserialization has an Architecture
+    // for CustomLocationSource register IDs instead of logging "null arch" translation errors.
+    TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret), sys_cc, pvec);
     tb.SetSystemCall(true, id);
     if (noreturn) tb.SetFunctionCanReturn(false);
     tl->AddNamedObject(QualifiedName(name), tb.Finalize());
@@ -325,7 +328,7 @@ void register_ctr_platforms(Ref<Architecture> arm6, Ref<Architecture> thumb6) {
   auto thumbEabi = thumb6->GetCallingConventionByName("aapcs-eabi");
   auto thumbSvc = thumb6->GetCallingConventionByName("ctr-svc");
 
-  auto* ctrArm = new CtrPlatform(arm6, "ctr-arm11");
+  Ref<Platform> ctrArm = new CtrPlatform(arm6, "ctr-arm11");
   ctrArm->RegisterDefaultCallingConvention(armVfp);
   ctrArm->RegisterCdeclCallingConvention(armVfp);
   ctrArm->RegisterCallingConvention(armEabi);
@@ -333,7 +336,7 @@ void register_ctr_platforms(Ref<Architecture> arm6, Ref<Architecture> thumb6) {
   ctrArm->SetSystemCallConvention(armSvc);
   Platform::Register("ctr", ctrArm);
 
-  auto* ctrThumb = new CtrPlatform(thumb6, "ctr-arm11-thumb");
+  Ref<Platform> ctrThumb = new CtrPlatform(thumb6, "ctr-arm11-thumb");
   ctrThumb->RegisterDefaultCallingConvention(thumbVfp);
   ctrThumb->RegisterCdeclCallingConvention(thumbVfp);
   ctrThumb->RegisterCallingConvention(thumbEabi);

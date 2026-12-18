@@ -4,7 +4,7 @@
 
 #include "arch/cp15_intrinsics.hpp"
 #include "arch/vfpv2.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "il.h"
 #include "util.hpp"
 
@@ -72,6 +72,18 @@ bool try_lift_vpush_vpop_quads(LowLevelILFunction& il, const uint8_t* data, size
   return true;
 }
 
+void push_unique_reg(std::vector<uint32_t>& regs, uint32_t reg) {
+  if (std::find(regs.begin(), regs.end(), reg) == regs.end()) regs.push_back(reg);
+}
+
+void append_missing_special_regs(std::vector<uint32_t>& regs, bool include_m_profile) {
+  for (uint32_t r = REGS_APSR; r <= REGS_APSR_NZCV; ++r) push_unique_reg(regs, r);
+  for (uint32_t r = REGS_FPSID; r <= REGS_FPINST2; ++r) push_unique_reg(regs, r);
+  if (include_m_profile) {
+    for (uint32_t r = REGS_MSP; r <= REGS_CONTROL; ++r) push_unique_reg(regs, r);
+  }
+}
+
 } // namespace
 
 Armv7BugfixHook::Armv7BugfixHook(Architecture* base, bool isThumb)
@@ -79,17 +91,21 @@ Armv7BugfixHook::Armv7BugfixHook(Architecture* base, bool isThumb)
 
 std::vector<uint32_t> Armv7BugfixHook::GetFullWidthRegisters() {
   auto regs = ArchitectureHook::GetFullWidthRegisters();
-  if (std::find(regs.begin(), regs.end(), FAKEREG_SYSCALL_INFO) == regs.end()) {
-    regs.push_back(FAKEREG_SYSCALL_INFO);
-  }
+  push_unique_reg(regs, FAKEREG_SYSCALL_INFO);
+  append_missing_special_regs(regs, m_isThumb);
   return regs;
 }
 
 std::vector<uint32_t> Armv7BugfixHook::GetAllRegisters() {
   auto regs = ArchitectureHook::GetAllRegisters();
-  if (std::find(regs.begin(), regs.end(), FAKEREG_SYSCALL_INFO) == regs.end()) {
-    regs.push_back(FAKEREG_SYSCALL_INFO);
-  }
+  push_unique_reg(regs, FAKEREG_SYSCALL_INFO);
+  append_missing_special_regs(regs, m_isThumb);
+  return regs;
+}
+
+std::vector<uint32_t> Armv7BugfixHook::GetSystemRegisters() {
+  auto regs = ArchitectureHook::GetSystemRegisters();
+  append_missing_special_regs(regs, m_isThumb);
   return regs;
 }
 
@@ -116,8 +132,8 @@ std::vector<NameAndType> Armv7BugfixHook::GetIntrinsicInputs(uint32_t intrinsic)
 
 std::vector<Confidence<Ref<Type>>> Armv7BugfixHook::GetIntrinsicOutputs(uint32_t intrinsic) {
   if (intrinsic == cp15::INTRIN_NX32_GET_TLS) {
-    auto ntr = new NamedTypeReference(StructNamedTypeClass, "nx.NxThreadLocalRegion32",
-                                      QualifiedName("NxThreadLocalRegion32"));
+    Ref<NamedTypeReference> ntr = new NamedTypeReference(StructNamedTypeClass, "nx.NxThreadLocalRegion32",
+                                                         QualifiedName("NxThreadLocalRegion32"));
     return {Type::PointerType(4, Type::NamedType(ntr))};
   }
   return ArchitectureHook::GetIntrinsicOutputs(intrinsic);

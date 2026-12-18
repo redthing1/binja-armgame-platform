@@ -125,14 +125,14 @@ void register_nds_platforms(Ref<Architecture> arm5, Ref<Architecture> thumb5,
   auto arm9Swi = arm5->GetCallingConventionByName("nds9-swi");
   auto thumb9Swi = thumb5->GetCallingConventionByName("nds9-swi");
 
-  auto* nds9 = new NdsPlatform(arm5, "nds-arm9", "armv5te-none-eabi");
+  Ref<Platform> nds9 = new NdsPlatform(arm5, "nds-arm9", "armv5te-none-eabi");
   nds9->RegisterDefaultCallingConvention(arm9Cc);
   nds9->RegisterCdeclCallingConvention(arm9Cc);
   nds9->RegisterCallingConvention(arm9Swi);
   nds9->SetSystemCallConvention(arm9Swi);
   Platform::Register("nds", nds9);
 
-  auto* nds9Thumb = new NdsPlatform(thumb5, "nds-arm9-thumb", "armv5te-none-eabi");
+  Ref<Platform> nds9Thumb = new NdsPlatform(thumb5, "nds-arm9-thumb", "armv5te-none-eabi");
   nds9Thumb->RegisterDefaultCallingConvention(thumb9Cc);
   nds9Thumb->RegisterCdeclCallingConvention(thumb9Cc);
   nds9Thumb->RegisterCallingConvention(thumb9Swi);
@@ -150,14 +150,14 @@ void register_nds_platforms(Ref<Architecture> arm5, Ref<Architecture> thumb5,
   auto arm7Swi = arm4->GetCallingConventionByName("nds7-swi");
   auto thumb7Swi = thumb4->GetCallingConventionByName("nds7-swi");
 
-  auto* nds7 = new NdsPlatform(arm4, "nds-arm7", "armv4t-none-eabi");
+  Ref<Platform> nds7 = new NdsPlatform(arm4, "nds-arm7", "armv4t-none-eabi");
   nds7->RegisterDefaultCallingConvention(arm7Cc);
   nds7->RegisterCdeclCallingConvention(arm7Cc);
   nds7->RegisterCallingConvention(arm7Swi);
   nds7->SetSystemCallConvention(arm7Swi);
   Platform::Register("nds", nds7);
 
-  auto* nds7Thumb = new NdsPlatform(thumb4, "nds-arm7-thumb", "armv4t-none-eabi");
+  Ref<Platform> nds7Thumb = new NdsPlatform(thumb4, "nds-arm7-thumb", "armv4t-none-eabi");
   nds7Thumb->RegisterDefaultCallingConvention(thumb7Cc);
   nds7Thumb->RegisterCdeclCallingConvention(thumb7Cc);
   nds7Thumb->RegisterCallingConvention(thumb7Swi);

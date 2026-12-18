@@ -28,13 +28,14 @@ Aarch64TlsHook::Aarch64TlsHook(Architecture* base) : ArchitectureHook(base) {
     }
     m_v[i] = base->GetRegisterByName("v" + std::to_string(i));
   }
+  m_syscall_info = base->GetRegisterByName("syscall_info");
 }
 
 std::vector<uint32_t> Aarch64TlsHook::GetFullWidthRegisters() {
   auto regs = ArchitectureHook::GetFullWidthRegisters();
-  const uint32_t sys = ArchitectureHook::GetRegisterByName("syscall_info");
-  if (sys != BN_INVALID_REGISTER && std::find(regs.begin(), regs.end(), sys) == regs.end()) {
-    regs.push_back(sys);
+  if (m_syscall_info != BN_INVALID_REGISTER &&
+      std::find(regs.begin(), regs.end(), m_syscall_info) == regs.end()) {
+    regs.push_back(m_syscall_info);
   }
   return regs;
 }
@@ -105,8 +106,8 @@ std::vector<NameAndType> Aarch64TlsHook::GetIntrinsicInputs(uint32_t intrinsic) 
 
 std::vector<Confidence<Ref<Type>>> Aarch64TlsHook::GetIntrinsicOutputs(uint32_t intrinsic) {
   if (intrinsic == cp15::INTRIN_NX_GET_TLS) {
-    auto ntr = new NamedTypeReference(StructNamedTypeClass, "nx.NxThreadLocalRegion",
-                                      QualifiedName("NxThreadLocalRegion"));
+    Ref<NamedTypeReference> ntr = new NamedTypeReference(StructNamedTypeClass, "nx.NxThreadLocalRegion",
+                                                         QualifiedName("NxThreadLocalRegion"));
     return {Type::PointerType(8, Type::NamedType(ntr))};
   }
   return ArchitectureHook::GetIntrinsicOutputs(intrinsic);

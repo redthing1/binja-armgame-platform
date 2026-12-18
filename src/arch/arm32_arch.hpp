@@ -9,16 +9,19 @@
 
 namespace armgame {
 
+class Thumb1Architecture;
+
 class ArmGameArchitecture : public BinaryNinja::Architecture {
   IsaProfile m_profile;
   BinaryNinja::Ref<BinaryNinja::Architecture> m_stockArm;
   BinaryNinja::Ref<BinaryNinja::Architecture> m_thumb;
+  Thumb1Architecture* m_thumb_impl = nullptr;
 
  public:
   ArmGameArchitecture(IsaProfile profile, BinaryNinja::Ref<BinaryNinja::Architecture> stockArm);
 
   IsaProfile profile() const { return m_profile; }
-  void set_thumb(BinaryNinja::Ref<BinaryNinja::Architecture> thumb) { m_thumb = std::move(thumb); }
+  void set_thumb(Thumb1Architecture* thumb);
   BinaryNinja::Ref<BinaryNinja::Architecture> thumb() const { return m_thumb; }
 
   BNEndianness GetEndianness() const override { return LittleEndian; }
@@ -51,6 +54,7 @@ class ArmGameArchitecture : public BinaryNinja::Architecture {
 
   std::vector<uint32_t> GetFullWidthRegisters() override;
   std::vector<uint32_t> GetAllRegisters() override;
+  std::vector<uint32_t> GetSystemRegisters() override;
   BNRegisterInfo GetRegisterInfo(uint32_t reg) override;
 
   bool GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen,
@@ -59,6 +63,8 @@ class ArmGameArchitecture : public BinaryNinja::Architecture {
                           std::vector<BinaryNinja::InstructionTextToken>& result) override;
   bool GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
                                 BinaryNinja::LowLevelILFunction& il) override;
+  void AnalyzeBasicBlocks(BinaryNinja::Function* function,
+                          BinaryNinja::BasicBlockAnalysisContext& context) override;
 
   bool CanAssemble() override;
   bool Assemble(const std::string& code, uint64_t addr, BinaryNinja::DataBuffer& result,

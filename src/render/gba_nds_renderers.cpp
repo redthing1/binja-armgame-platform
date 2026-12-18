@@ -167,8 +167,9 @@ class NdsGxPackedCmdRenderer : public ConstantRenderer {
                       BNOperatorPrecedence) override {
     if (is_bitwise_operand(instr)) return false;
     if (!type_has_name(type, "NdsGxPackedCmd") && !parent_context_matches(instr, "NdsGxPackedCmd")) return false;
-    const uint32_t u = static_cast<uint32_t>(val);
-    if (u == 0) return false;
+    const uint64_t u64 = static_cast<uint64_t>(val);
+    if (u64 == 0 || u64 > 0xFFFFFFFFULL) return false;
+    const uint32_t u = static_cast<uint32_t>(u64);
     const uint8_t c[4] = {
         static_cast<uint8_t>(u & 0xFFU),
         static_cast<uint8_t>((u >> 8) & 0xFFU),

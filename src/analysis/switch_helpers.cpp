@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <set>
 #include <string>
 
@@ -281,9 +283,15 @@ std::optional<size_t> extract_gcc_case_count(BinaryView* view, uint64_t func_sta
 }
 
 void run_detect_helpers(Ref<AnalysisContext> ctx) {
+  if (!ctx) return;
   auto view = ctx->GetBinaryView();
   if (!view || !is_armgame_platform(view->GetDefaultPlatform())) return;
   detect_and_store_switch_helpers(view);
+}
+
+std::mutex& switch_datavar_mutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
 }
 
 } // namespace
@@ -544,16 +552,42 @@ std::optional<ParsedSwitchTable> parse_switch_table(BinaryView* view, Architectu
   return std::nullopt;
 }
 
+void define_auto_switch_table_datavar(BinaryView* view, uint64_t table_addr, size_t table_bytes,
+                                      const Ref<Type>& type, bool overwrite_auto) {
+  if (!view || !type || table_bytes == 0) return;
+  if (table_addr > std::numeric_limits<uint64_t>::max() - table_bytes) return;
+  const uint64_t table_end = table_addr + table_bytes;
+
+  std::lock_guard<std::mutex> lock(switch_datavar_mutex());
+
+  // Check any DataVariable covering `table_addr` (including one starting BEFORE `table_addr`).
+  DataVariable existing;
+  if (view->GetDataVariableAtAddress(table_addr, existing)) {
+    if (!existing.autoDiscovered) return;
+    if (!overwrite_auto) return;
+  }
+
+  // Check any user-defined DataVariable starting inside `(table_addr, table_end)`.
+  uint64_t cur = table_addr;
+  while (cur < table_end) {
+    const uint64_t next = view->GetNextDataVariableStartAfterAddress(cur);
+    if (next <= cur || next >= table_end) break;
+    DataVariable dv;
+    if (view->GetDataVariableAtAddress(next, dv) && dv.address == next && !dv.autoDiscovered) {
+      return;
+    }
+    cur = next;
+  }
+
+  view->DefineDataVariable(table_addr, type);
+}
+
 void define_switch_table_datavar(BinaryView* view, const ParsedSwitchTable& tbl) {
   if (!view || tbl.table_bytes == 0 || tbl.elem_size == 0) return;
-  DataVariable existing;
-  if (view->GetDataVariableAtAddress(tbl.table_addr, existing) && existing.address == tbl.table_addr &&
-      !existing.autoDiscovered) {
-    return; // Never overwrite user-defined data variable.
-  }
   const size_t count = tbl.table_bytes / tbl.elem_size;
+  if (count == 0) return;
   auto elem = Type::IntegerType(tbl.elem_size, tbl.elem_signed);
-  view->DefineDataVariable(tbl.table_addr, Type::ArrayType(elem, count));
+  define_auto_switch_table_datavar(view, tbl.table_addr, tbl.table_bytes, Type::ArrayType(elem, count), true);
 }
 
 bool register_switch_helpers_activity(Workflow* moduleWorkflow) {

@@ -53,12 +53,22 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   auto hookedArm = Architecture::GetByName("armv7");
   auto hookedThumb = Architecture::GetByName("thumb2");
   auto hookedArm64 = Architecture::GetByName("aarch64");
-  hookedArm64->RegisterCallingConvention(new armgame::abi::Aapcs64Convention(hookedArm64));
-  hookedArm64->RegisterCallingConvention(new armgame::abi::Nx64SvcCallingConvention(hookedArm64));
-  hookedArm->RegisterCallingConvention(new armgame::abi::Armv7VfpConvention(hookedArm));
-  hookedArm->RegisterCallingConvention(new armgame::abi::Nx32SvcCallingConvention(hookedArm));
-  hookedThumb->RegisterCallingConvention(new armgame::abi::Armv7VfpConvention(hookedThumb));
-  hookedThumb->RegisterCallingConvention(new armgame::abi::Nx32SvcCallingConvention(hookedThumb));
+  if (!hookedArm || !hookedThumb || !hookedArm64) {
+    LogError("ARM Game Platform failed to retrieve hooked ARMv7/ARM64 architectures.");
+    return false;
+  }
+
+  auto reg_cc = [](const Ref<Architecture>& arch, Ref<CallingConvention> cc) {
+    arch->RegisterCallingConvention(cc);
+    return cc;
+  };
+
+  reg_cc(hookedArm64, new armgame::abi::Aapcs64Convention(hookedArm64));
+  reg_cc(hookedArm64, new armgame::abi::Nx64SvcCallingConvention(hookedArm64));
+  reg_cc(hookedArm, new armgame::abi::Armv7VfpConvention(hookedArm));
+  reg_cc(hookedArm, new armgame::abi::Nx32SvcCallingConvention(hookedArm));
+  reg_cc(hookedThumb, new armgame::abi::Armv7VfpConvention(hookedThumb));
+  reg_cc(hookedThumb, new armgame::abi::Nx32SvcCallingConvention(hookedThumb));
 
   for (armgame::IsaProfile profile :
        {armgame::IsaProfile::Armv4T, armgame::IsaProfile::Armv5TE, armgame::IsaProfile::Armv6KVfpv2}) {
@@ -69,24 +79,20 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
     Architecture::Register(thumb);
 
     const bool vfpv2 = armgame::has_vfpv2(profile);
-    auto* armEabi = new armgame::abi::AapcsEabiConvention(arm, vfpv2);
-    arm->RegisterCallingConvention(armEabi);
-    auto* thumbEabi = new armgame::abi::AapcsEabiConvention(thumb, vfpv2);
-    thumb->RegisterCallingConvention(thumbEabi);
+    Ref<CallingConvention> armEabi = reg_cc(arm, new armgame::abi::AapcsEabiConvention(arm, vfpv2));
+    Ref<CallingConvention> thumbEabi = reg_cc(thumb, new armgame::abi::AapcsEabiConvention(thumb, vfpv2));
 
     if (vfpv2) {
-      auto* armVfp = new armgame::abi::AapcsVfpConvention(arm);
-      arm->RegisterCallingConvention(armVfp);
+      Ref<CallingConvention> armVfp = reg_cc(arm, new armgame::abi::AapcsVfpConvention(arm));
       arm->SetDefaultCallingConvention(armVfp);
       arm->SetCdeclCallingConvention(armVfp);
 
-      auto* thumbVfp = new armgame::abi::AapcsVfpConvention(thumb);
-      thumb->RegisterCallingConvention(thumbVfp);
+      Ref<CallingConvention> thumbVfp = reg_cc(thumb, new armgame::abi::AapcsVfpConvention(thumb));
       thumb->SetDefaultCallingConvention(thumbVfp);
       thumb->SetCdeclCallingConvention(thumbVfp);
 
-      arm->RegisterCallingConvention(new armgame::abi::CtrSvcCallingConvention(arm));
-      thumb->RegisterCallingConvention(new armgame::abi::CtrSvcCallingConvention(thumb));
+      reg_cc(arm, new armgame::abi::CtrSvcCallingConvention(arm));
+      reg_cc(thumb, new armgame::abi::CtrSvcCallingConvention(thumb));
     } else {
       arm->SetDefaultCallingConvention(armEabi);
       arm->SetCdeclCallingConvention(armEabi);
@@ -94,13 +100,13 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
       thumb->SetCdeclCallingConvention(thumbEabi);
 
       if (profile == armgame::IsaProfile::Armv4T) {
-        arm->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(arm, "gba-swi"));
-        thumb->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(thumb, "gba-swi"));
-        arm->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(arm, "nds7-swi"));
-        thumb->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(thumb, "nds7-swi"));
+        reg_cc(arm, new armgame::abi::SwiCallingConvention(arm, "gba-swi"));
+        reg_cc(thumb, new armgame::abi::SwiCallingConvention(thumb, "gba-swi"));
+        reg_cc(arm, new armgame::abi::SwiCallingConvention(arm, "nds7-swi"));
+        reg_cc(thumb, new armgame::abi::SwiCallingConvention(thumb, "nds7-swi"));
       } else {
-        arm->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(arm, "nds9-swi"));
-        thumb->RegisterCallingConvention(new armgame::abi::SwiCallingConvention(thumb, "nds9-swi"));
+        reg_cc(arm, new armgame::abi::SwiCallingConvention(arm, "nds9-swi"));
+        reg_cc(thumb, new armgame::abi::SwiCallingConvention(thumb, "nds9-swi"));
       }
     }
   }
@@ -111,6 +117,10 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   auto thumb5 = Architecture::GetByName("thumb-v5te");
   auto arm6 = Architecture::GetByName("arm-v6k-vfpv2");
   auto thumb6 = Architecture::GetByName("thumb-v6k-vfpv2");
+  if (!arm4 || !thumb4 || !arm5 || !thumb5 || !arm6 || !thumb6) {
+    LogError("ARM Game Platform failed to retrieve registered ARMv4T/v5TE/v6K architectures.");
+    return false;
+  }
   armgame::platform::register_gba_platforms(arm4, thumb4);
   armgame::platform::register_nds_platforms(arm5, thumb5, arm4, thumb4);
   armgame::platform::register_ctr_platforms(arm6, thumb6);

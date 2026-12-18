@@ -4,7 +4,7 @@
 #include <string>
 
 #include "arch/isa_filter.hpp"
-#include "armv7.h"
+#include "arch/armv7_disasm.hpp"
 #include "il.h"
 #include "lowlevelilinstruction.h"
 
